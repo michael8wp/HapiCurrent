@@ -1,0 +1,31 @@
+# Local-only historical references
+/Archived/
+
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Machine-local secrets and credentials
+.env
+.env.*
+!.env.example
+secrets/
+local-secrets/
+*.pem
+*.key
+
+# Local runtime state and databases
+instance/
+local-data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Common OS detritus
+.DS_Store
+Thumbs.db

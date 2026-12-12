@@ -1,0 +1,38 @@
+/* Live ticker presentation; candle history remains a separate chart layer. */
+.market-live-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    min-height: 82px;
+    padding: 15px 20px;
+    border-block: 1px solid var(--line);
+    background: linear-gradient(110deg, #101a23, #0e151d 68%);
+}
+.market-live-strip .eyebrow { margin: 0 0 8px; }
+#market-live-price {
+    display: inline-block;
+    color: var(--text);
+    font-size: 25px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.5px;
+    transition: color .18s ease;
+}
+#market-live-price.is-up { color: var(--positive); }
+#market-live-price.is-down { color: var(--negative); }
+#market-ticker-meta {
+    margin: 0;
+    text-align: right;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+#market-connection[data-state="connected"] { color: var(--positive); }
+#market-connection[data-state="reconnecting"],
+#market-connection[data-state="connecting"] { color: var(--amber); }
+#market-connection[data-state="error"],
+#market-connection[data-state="disconnected"] { color: var(--muted); }
+@media (max-width: 620px) {
+    .market-live-strip { align-items: flex-start; flex-direction: column; gap: 9px; }
+    #market-ticker-meta { text-align: left; }
+}

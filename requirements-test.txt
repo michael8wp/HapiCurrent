@@ -1,0 +1,2 @@
+-r requirements.txt
+httpx2>=2.18,<3  # Required by Starlette's TestClient for the full test suite

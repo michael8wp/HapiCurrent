@@ -1,0 +1,97 @@
+# HapiCurrent Domain and SDK Interface Contract
+
+This document describes the tested contracts in `contracts.py` and their relation to the running app. It replaces the earlier speculative adapter/write contract. These schemas define data shape only; they do not implement trading, risk policy, persistence, authentication, or authorization.
+
+## Scope and safety
+
+- The active app exposes **public, read-only Coinbase market data**: product catalog, candle REST responses, and a latest-trade ticker WebSocket.
+- Paper-domain contracts below are foundations for later milestones; no paper execution service is connected yet.
+- `Archived/SDK_Interfaces.py` preserves old `TradeIntentObject`, `AdapterResponse`, `BalanceSnapshot`, `MarketData`, and `OHLCVData` definitions for historical reference only. The entire disconnected source tree is under `Archived/`; none of it is an active app contract. The old `action`-based write example is not a supported execution API. Do not connect the archived authenticated Coinbase adapter as part of M0–2.
+- Canonical models use Pydantic v2, reject undeclared fields, and support JSON serialization with `model_dump(mode="json")` / `model_dump_json()`.
+
+## Active public market contracts
+
+### Product catalog
+
+`MarketProduct` matches each entry in `/api/v1/market/products`:
+
+```json
+{
+  "id": "BTC-USD",
+  "base_currency": "BTC",
+  "quote_currency": "USD",
+  "display_name": "BTC/USD",
+  "status": "online"
+}
+```
+
+The route currently returns only validated online products. Product ID is the Coinbase `BASE-QUOTE` identifier.
+
+### Candles
+
+`MarketCandle` matches a candle object returned in `/api/v1/market/{symbol}/candles`. `time` is Unix epoch **seconds** (UTC); OHLC prices are quote currency per base unit; volume is base-asset quantity. Prices must be finite and positive, volume finite and non-negative, and OHLC bounds must be consistent. The response envelope is `CandleSeries`; `timeframe` belongs to that envelope, not each individual candle.
+
+```json
+{
+  "exchange": "coinbase",
+  "symbol": "BTC-USD",
+  "timeframe": "1m",
+  "candles": [{"time": 60, "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 2}]
+}
+```
+
+### Latest-trade ticker
+
+`MarketTickerEvent` matches the `market.ticker` WebSocket event. This is a latest-trade ticker, **not** a complete candle, order book, or 24-hour ticker:
+
+```json
+{
+  "type": "market.ticker",
+  "data": {
+    "exchange": "coinbase",
+    "symbol": "BTC-USD",
+    "price": 100.25,
+    "last_size": 0.01,
+    "best_bid": 100.2,
+    "best_ask": 100.3,
+    "side": "buy",
+    "time": "2026-12-07T12:00:00Z",
+    "trade_id": 123,
+    "sequence": 456
+  }
+}
+```
+
+`time` is the provider trade timestamp; `last_size` is base-asset quantity. Bid/ask, side, trade ID, and sequence may be null when the normalizer cannot supply them.
+
+## Paper-trading domain contracts (not yet wired)
+
+### Strategy signal
+
+`StrategySignal` describes a strategy result before risk evaluation. Canonical names are `side` (`BUY`, `SELL`, or `HOLD`) and `entry_price`; `action` and `entry_px` are not accepted. `entry_price` is quote currency per base unit and may be absent until a strategy provides it.
+
+### Risk evaluation
+
+`RiskEvaluationRequest` carries a candidate, quote currency, paper equity, a reference price/time, a required stop for BUY entries, and an optional requested quantity in base-asset units. `RiskPolicy` and `RiskEvaluationContext` must be supplied explicitly; they contain the allowed products, sizing/exposure/cost limits, open-position counts, cash/exposure totals, and venue quantity rules. No policy instance or hidden account balance is installed by default.
+
+The proposed test policy uses 0.40% entry/exit fees, 0.05% entry slippage, and 0.10% stop slippage; these are explicit configuration inputs, not service defaults or proven-optimal values. Some sizing examples use assumed `$1.00` entry and `$0.90` stop fixtures only. The caller supplies all account aggregates rather than a portfolio service computing them: `portfolio_equity` is USD cash plus holdings marked at bid (cold storage excluded), `current_symbol_exposure` and `total_exposure` include held notional and pending buys plus their fees, and the open-position counts include pending entries. `reference_price` must be the current ask for a market BUY or the limit price for a limit BUY (current bid for a SELL); `quote_time` timestamps that quote. The cash cap includes estimated entry fee and slippage. These are caller/input responsibilities, not hidden defaults or independently cross-checked against a ledger by the pure evaluator.
+
+`backend.risk.evaluate_risk` is a pure, deterministic evaluator. BUY sizing uses the configured fraction of explicit equity, stop distance plus entry/exit fees and slippage, per-position/total exposure caps, available cash, any requested-quantity cap, and venue-step rounding. SELL exits use only supplied unreserved holdings and bypass entry limits. Quotes older than the policy's maximum age, unsupported products/currencies, missing/invalid stop inputs, open positions, and below-minimum quantities return reason codes. Decimal risk fields serialize as JSON strings to preserve precision.
+
+The tested XRP-USD values (3% risk, 25% per-position, 50% total exposure, 1 position/strategy, 2/account, 5-second quote age, 3x cost floor) are proposed test policy, not proven-optimal values or implicit production defaults. The evaluator does not reserve funds, reject duplicate order IDs, mutate the paper ledger, or log equity/PnL/peak metrics. Atomic reservation, idempotency, and telemetry belong to the later stateful paper ledger/execution layer. Daily-loss/drawdown limits remain disabled.
+
+### Paper portfolio
+
+`PaperPortfolioSnapshot.mode` is always `paper`; a `live` value is rejected. `PaperBalance.available` and `.locked` are denominated in `.asset`. `PaperPosition.base_quantity` is in the symbol's base asset; entry/mark prices and unrealized PnL are in its quote asset. Total equity may be unknown; if supplied it is denominated in `valuation_currency`. No starting balance, fee schedule, or valuation method is implied.
+
+## Canonical naming and units
+
+- Use `side`, not `action`, for strategy direction.
+- Use `entry_price`, not `entry_px`.
+- Use `requested_quantity` / `approved_quantity` for risk sizing and `base_quantity` for a paper position. All are base-asset units.
+- Prices are quote currency per base unit. Equity and total-equity amounts use the explicitly named quote/valuation currency.
+- Active candle timestamps are seconds; the legacy `timestamp_ms` fields are not used by active market routes.
+
+## Legacy compatibility boundary
+
+The old schema module and other disconnected prototypes are preserved under `Archived/` for historical reference; they are not import dependencies of active runtime code. `contracts.py` is the only canonical schema module for new work. The archived names and fields must not be used as new service contracts. Any later execution work requires a separately approved design and a server-enforced paper/live boundary; the archived sources do not authorize exchange writes or credential handling.
