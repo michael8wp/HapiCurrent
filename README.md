@@ -14,11 +14,7 @@ Legacy adapter, data-abstraction, portfolio-state, strategy, risk, and SDK-inter
 - The market-history endpoint serves public data only; it does not invoke archived strategy, risk, state, or execution prototypes. The typed data-only domain contracts live in `contracts.py`.
 - This boundary lets the UI evolve without putting exchange credentials or authoritative trading state in the browser.
 
-## Current status and build plan
-
-For project-specific agent instructions and a quick code map, start with [AGENTS.md](AGENTS.md) and [WORKSPACE_GUIDE.md](WORKSPACE_GUIDE.md). `setup_git_identity.ps1` is the interactive repository-local Git identity helper; it does not commit or change global config.
-
-See [BUILD_PLAN_CURRENT.md](BUILD_PLAN_CURRENT.md) for the canonical TODO list, reconciled against both older build plans and the active app/tests. `BUILD_PLAN.md` and `BUILD_PLAN_PH2.md` remain reference documents; where their completion marks or baseline descriptions conflict with the running code, the reconciled plan records the current status.
+## Current app status
 
 The active app provides public Coinbase market data, a scoped live ticker, request-time strategy and risk evaluation APIs, and an explicitly unconfigured paper-snapshot API. It does not yet simulate fills, maintain a paper ledger, run bots, connect exchange accounts, store credentials, or place orders. Exchange access remains public/read-only; live execution is not enabled.
 

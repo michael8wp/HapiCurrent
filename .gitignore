@@ -29,3 +29,11 @@ local-data/
 # Common OS detritus
 .DS_Store
 Thumbs.db
+
+# Local-only agent, planning, and setup files
+/AGENTS.md
+/WORKSPACE_GUIDE.md
+/BUILD_PLAN.md
+/BUILD_PLAN_CURRENT.md
+/BUILD_PLAN_PH2.md
+/setup_git_identity.ps1
