@@ -21,6 +21,12 @@ This document describes the tested contracts in `contracts.py` and their relatio
 
 Book IDs and command IDs are scoped to the parent account. Retrying the same validated opening (including row order) returns the original snapshot; conflicting reuse or reopening fails. The reference registry scopes retries to its lifetime; SQLite preserves them across restarts. Use a trusted asset precision map. The reference caps expanded unit counts at 128 digits to bound exponent expansion, not as a venue policy. Opening snapshots encode signed units, sequence and UTC microseconds as decimal strings with integer asset scales. The v1 portfolio endpoint is unchanged.
 
+## Offline paper previews
+
+`backend.paper_profiles.PaperMarket.limit` checks a simulated buy or sell against a frozen BTC/USD spot snapshot. Supply decimal strings and the local base scale. A price off the venue grid is rejected, not rounded. Post-only checks the instruction, not whether the order would cross. Coinbase quote bounds are modeled against exact price × size.
+
+`allocation_status` checks a separate asset `allocate` grant against parent free units. The caller supplies the matching parent projection and uses the same atomic scale for amounts and caps. Reserved units are unavailable. Neither preview verifies exchange access, reserves funds, moves assets or submits orders.
+
 ## Paper capability status
 
 `PaperProfile.check` reports evidence separately from the effective `reason`. States: `unsupported` (venue or adapter), `not_applicable` (irrelevant to target), `not_exposed` (not queryable), `unknown` (missing, future or inconclusive), `stale` (expired), `denied` (explicit negative) and `granted`. Denial retains the `exchange_restricted` reason. A local veto leaves the evidence granted but makes `available` false. `Unresolved` carries a time-bounded non-grant; raw exchange observations are never grants. Results include observation/expiry and snapshot revision where known. Wrong-scope results disclose neither timestamps nor revision. Catalog membership assumes a complete simulated catalog, not partial live discovery.

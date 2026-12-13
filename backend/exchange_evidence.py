@@ -124,6 +124,10 @@ def _product(family, data):
     if (set(data) != {native} or (row["base"], row["quote"], row["altname"], row["wsname"]) !=
             (base, quote, "XBTUSD", "XBT/USD")):
         raise ValueError("unexpected Kraken mapping")
+    if (row.get("aclass_base") != "currency" or row.get("aclass_quote") != "currency"
+            or row.get("lot") != "unit" or type(row.get("lot_multiplier")) is not int
+            or row["lot_multiplier"] != 1):
+        raise ValueError("unsupported Kraken spot lot mapping")
     if type(row["lot_decimals"]) is not int or row["lot_decimals"] < 0:
         raise ValueError("invalid lot precision")
     return dict(status=_text(row["status"]), price_step=_positive(row["tick_size"]),
