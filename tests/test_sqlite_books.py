@@ -44,7 +44,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertEqual(fresh.snapshot("b", "one"), empty)
         self.assertEqual([p.units for p in original.balances], [12345678901234567890101, 1])
         with closing(sqlite3.connect(self.books.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(db.execute("SELECT count(*) FROM postings").fetchone(), (4,))
 
     def test_retries_and_conflicts_across_connections(self):
@@ -144,6 +144,8 @@ class SQLiteTests(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS archives')
             db.execute('DROP TABLE IF EXISTS restores')
             db.execute('DROP TABLE IF EXISTS deletions')
+            db.execute('DROP TABLE IF EXISTS order_events')
+            db.execute('DROP TABLE IF EXISTS orders')
             for table in ('funding', 'holds', 'parent_events', 'trades'):
                 db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
             db.execute("DROP TABLE cost_policies")
@@ -161,7 +163,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertEqual(self.connect().snapshot("a", "one"), migrated)
         self.assertEqual(self.connect().open(request(account="b")).event.processed_remainder_ns, 0)
         with closing(sqlite3.connect(self.books.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("DELETE FROM openings")
@@ -173,6 +175,8 @@ class SQLiteTests(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS archives')
             db.execute('DROP TABLE IF EXISTS restores')
             db.execute('DROP TABLE IF EXISTS deletions')
+            db.execute('DROP TABLE IF EXISTS order_events')
+            db.execute('DROP TABLE IF EXISTS orders')
             for table in ('funding', 'holds', 'parent_events', 'trades'):
                 db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
             db.execute("DROP TABLE cost_policies")

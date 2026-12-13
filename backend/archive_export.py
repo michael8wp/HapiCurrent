@@ -8,7 +8,8 @@ import uuid
 from pathlib import Path
 
 FORMAT = 'hapicurrent-paper-book-export'
-_BOOK_TABLES = ('openings', 'funding', 'holds', 'parent_events', 'trades', 'archives', 'restores')
+_BOOK_TABLES = ('openings', 'funding', 'holds', 'parent_events', 'trades', 'archives', 'restores', 'orders',
+                'order_events')
 
 
 def export_target(value) -> Path:

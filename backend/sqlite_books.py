@@ -11,6 +11,7 @@ from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
 from backend import archive_export
 from backend.archives import Archive, Deletion, DeletionWarning, Restoration
+from backend.order_engine import OrderEngine
 from backend.performance import CostMethod, CostPolicy, TradeFill, report
 from backend.clocks import Clock
 from backend.journal_order import JournalEvent
@@ -20,7 +21,7 @@ from backend.time_us import Instant
 from contracts import OpenPaperBook
 
 
-class SQLiteBooks:
+class SQLiteBooks(OrderEngine):
     def __init__(self, data_root: Path, clock: Clock, asset_scales: dict[str, int]):
         self.path = data_root.resolve() / "paper-books.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -29,7 +30,7 @@ class SQLiteBooks:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 8:
+            if version == 9:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -54,9 +55,12 @@ class SQLiteBooks:
             if version == 6:
                 funding.upgrade_archives(db)
                 version = 7
-            if version != 7:
+            if version == 7:
+                funding.upgrade_exports(db)
+                version = 8
+            if version != 8:
                 raise ValueError("not an empty or supported paper journal")
-            funding.upgrade_exports(db)
+            funding.upgrade_orders(db)
 
     @staticmethod
     def _create_v1(db):
@@ -290,6 +294,8 @@ class SQLiteBooks:
                 raise ValueError('scope_mismatch')
             if request.hold_id in journal.released:
                 raise ValueError('hold_released')
+            if funding.order_hold(db, request.account_id, request.book_id, request.hold_id):
+                raise ValueError('order_hold')
             processed = self._clock.wall()
             return funding.append(db, journal, 'release', command_id, request.hold_id, funding.binding(scope),
                                   *original, received, processed)
@@ -360,6 +366,8 @@ class SQLiteBooks:
                 raise ValueError('scope_mismatch')
             if request.hold_id in journal.released:
                 raise ValueError('hold_released')
+            if funding.order_hold(db, request.account_id, request.book_id, request.hold_id):
+                raise ValueError('order_hold')
             processed = self._clock.wall()
             return funding.append(db, journal, 'parent_release', command_id, request.hold_id, bound, *original,
                                   received, processed)
@@ -473,6 +481,8 @@ class SQLiteBooks:
             if self._archived(db, account_id, book_id) is not None:
                 raise ValueError('book_archived')
             self._new_command(db, journal, account_id, command_id)
+            if funding.open_orders_exist(db, account_id, book_id):
+                raise ValueError('open_orders')
             if set(journal.holds) - journal.released:
                 raise ValueError('open_holds')
             if successor is not None:
@@ -557,8 +567,11 @@ class SQLiteBooks:
         if current is None:
             raise ValueError('book_active')
         trades = db.execute('SELECT count(*) FROM trades WHERE account=? AND book=?', (account, book)).fetchone()[0]
-        # EX-01 adds 'pending_orders' here; every warning is part of the confirmation token.
-        warnings = ('permanent_deletion',) + (('has_trades',) if trades else ())
+        orders = db.execute('SELECT count(*) FROM orders WHERE account=? AND book=?', (account, book)).fetchone()[0]
+        pending = funding.open_orders_exist(db, account, book)  # Archival refuses open orders; kept defensively.
+        # Every warning is part of the confirmation token.
+        warnings = (('permanent_deletion',) + (('has_trades',) if trades else ()) + (('has_orders',) if orders else ())
+                    + (('pending_orders',) if pending else ()))
         token = hashlib.sha256(json.dumps([account, book, opening.event.stream_id, current.command_id,
                                            current.last_sequence, trades, warnings]).encode()).hexdigest()
         return DeletionWarning(account, book, current.command_id, current.last_sequence, trades, warnings, token)
@@ -609,7 +622,8 @@ class SQLiteBooks:
                         account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
                         warning.trades, bound, now.instant.unix_us, now.remainder_ns, digest))
                     db.execute('DELETE FROM postings WHERE stream=?', (stream,))
-                    for table in ('trades', 'parent_events', 'holds', 'funding', 'restores', 'archives', 'openings'):
+                    for table in ('order_events', 'orders', 'trades', 'parent_events', 'holds', 'funding', 'restores',
+                                  'archives', 'openings'):
                         db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
                     return self._deletion(db, account_id, book_id)
             except BaseException:

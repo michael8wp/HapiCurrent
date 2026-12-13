@@ -296,6 +296,97 @@ def upgrade_exports(db):
     db.execute('PRAGMA user_version=8')
 
 
+_OPEN_ORDER = """EXISTS (SELECT 1 FROM order_events e JOIN orders o ON o.account=e.account AND o.client=e.client
+    WHERE o.account={account} AND o.book={book}
+      AND e.revision=(SELECT max(revision) FROM order_events WHERE account=e.account AND client=e.client)
+      AND e.kind IN ('accepted','filled') AND CAST(e.filled AS INTEGER) < CAST(o.units AS INTEGER))"""
+
+
+def upgrade_orders(db):
+    """v8 -> v9 under BEGIN IMMEDIATE: append-only paper orders and their events (EX-01).
+
+    Money still moves only through holds and trades in the book stream. An order's open hold can be
+    released only after an order event stops referencing it, open orders block archival, and order
+    rows of archived books are frozen like every other event.
+    """
+    expected = {'deletion_export', 'deletion_order', 'restore_order', 'archive_order', 'archive_without_holds',
+                'deleted_openings', 'policy_locked', 'prevent_UPDATE_deletions', 'prevent_DELETE_deletions'}
+    expected |= {f'prevent_DELETE_{t}' for t in _EVENTS + ('openings', 'archives', 'restores', 'postings')}
+    expected |= {f'archived_{t}' for t in _EVENTS} | {f'next_seq_{t}' for t in _EVENTS}
+    if not expected.issubset(_triggers(db)) or 'export_sha256' not in _columns(db, 'deletions'):
+        raise ValueError('unexpected export journal layout')
+    db.execute("""CREATE TABLE orders (
+        account TEXT NOT NULL, book TEXT NOT NULL, client TEXT NOT NULL, bot TEXT, initiator TEXT NOT NULL,
+        payload TEXT NOT NULL, binding TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')),
+        base TEXT NOT NULL, base_scale INTEGER NOT NULL, quote TEXT NOT NULL, quote_scale INTEGER NOT NULL,
+        units TEXT NOT NULL CHECK(CAST(units AS INTEGER) > 0 AND CAST(CAST(units AS INTEGER) AS TEXT) = units),
+        limit_price TEXT, tif TEXT NOT NULL, expires_us INTEGER,
+        expires_ns INTEGER CHECK(expires_ns IS NULL OR (expires_us IS NOT NULL AND expires_ns BETWEEN 0 AND 999)),
+        submitted_us INTEGER NOT NULL, submitted_ns INTEGER NOT NULL CHECK(submitted_ns BETWEEN 0 AND 999),
+        PRIMARY KEY(account,client), FOREIGN KEY(account,book) REFERENCES openings(account,book))""")
+    db.execute("""CREATE TABLE order_events (
+        account TEXT NOT NULL, book TEXT NOT NULL, client TEXT NOT NULL, revision INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('accepted','rejected','filled','cancelled','expired')),
+        command TEXT NOT NULL, reason TEXT, filled TEXT NOT NULL CHECK(CAST(filled AS INTEGER) >= 0
+            AND CAST(CAST(filled AS INTEGER) AS TEXT) = filled),
+        hold TEXT, execution TEXT, binding TEXT NOT NULL, recorded_us INTEGER NOT NULL,
+        recorded_ns INTEGER NOT NULL CHECK(recorded_ns BETWEEN 0 AND 999),
+        PRIMARY KEY(account,client,revision), UNIQUE(account,command),
+        FOREIGN KEY(account,client) REFERENCES orders(account,client))""")
+    deleted = 'EXISTS (SELECT 1 FROM deletions d WHERE d.account=OLD.account AND d.book=OLD.book)'
+    current = ("EXISTS (SELECT 1 FROM archives a WHERE a.account=NEW.account AND a.book=NEW.book AND NOT EXISTS "
+               "(SELECT 1 FROM restores r WHERE r.account=a.account AND r.archive=a.command))")
+    for table in ('orders', 'order_events'):
+        db.execute(f"CREATE TRIGGER prevent_UPDATE_{table} BEFORE UPDATE ON {table} "
+                   "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+        db.execute(f"CREATE TRIGGER prevent_DELETE_{table} BEFORE DELETE ON {table} WHEN NOT {deleted} "
+                   "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+        db.execute(f"""CREATE TRIGGER archived_{table} BEFORE INSERT ON {table} WHEN {current}
+            BEGIN SELECT RAISE(ABORT,'archived book'); END""")
+    prev = ("(SELECT {col} FROM order_events p WHERE p.account=NEW.account AND p.client=NEW.client "
+            "AND p.revision=NEW.revision-1)")
+    units = '(SELECT CAST(units AS INTEGER) FROM orders o WHERE o.account=NEW.account AND o.client=NEW.client)'
+    filled = 'CAST(NEW.filled AS INTEGER)'
+    prev_filled = f"CAST({prev.format(col='filled')} AS INTEGER)"
+    db.execute(f"""CREATE TRIGGER order_event_order BEFORE INSERT ON order_events
+        WHEN NOT EXISTS (SELECT 1 FROM orders o WHERE o.account=NEW.account AND o.client=NEW.client
+                         AND o.book=NEW.book)
+          OR NEW.revision != 1 + (SELECT count(*) FROM order_events WHERE account=NEW.account AND client=NEW.client)
+          OR (NEW.revision = 1) != (NEW.kind IN ('accepted','rejected'))
+          OR (NEW.kind IN ('accepted','rejected') AND NEW.filled != '0')
+          OR (NEW.kind IN ('rejected','cancelled','expired') AND NEW.hold IS NOT NULL)
+          OR (NEW.kind = 'rejected' AND NEW.reason IS NULL)
+          OR {filled} > {units} OR (NEW.kind = 'filled' AND ({filled} = {units}) != (NEW.hold IS NULL))
+          OR (NEW.revision > 1 AND ({prev.format(col='kind')} IN ('rejected','cancelled','expired')
+              OR {prev_filled} = {units}))
+          OR (NEW.kind = 'filled' AND {filled} <= {prev_filled})
+          OR (NEW.kind IN ('cancelled','expired') AND {filled} != {prev_filled})
+        BEGIN SELECT RAISE(ABORT,'invalid order event'); END""")
+    db.execute('DROP TRIGGER IF EXISTS archive_open_orders')
+    db.execute(f"""CREATE TRIGGER archive_open_orders BEFORE INSERT ON archives
+        WHEN {_OPEN_ORDER.format(account='NEW.account', book='NEW.book')}
+        BEGIN SELECT RAISE(ABORT,'open orders'); END""")
+    for table in ('holds', 'parent_events'):
+        db.execute(f'DROP TRIGGER IF EXISTS order_hold_{table}')
+        db.execute(f"""CREATE TRIGGER order_hold_{table} BEFORE INSERT ON {table}
+            WHEN NEW.kind = 'release' AND EXISTS (SELECT 1 FROM order_events e WHERE e.account=NEW.account
+                AND e.book=NEW.book AND e.hold=NEW.hold AND e.revision=(SELECT max(revision) FROM order_events
+                WHERE account=e.account AND client=e.client))
+            BEGIN SELECT RAISE(ABORT,'order hold'); END""")
+    db.execute('PRAGMA user_version=9')
+
+
+def open_orders_exist(db, account, book):
+    return db.execute('SELECT ' + _OPEN_ORDER.format(account='?', book='?'), (account, book)).fetchone()[0] == 1
+
+
+def order_hold(db, account, book, hold):
+    """True while an order's latest event still owns this hold (only the executor may release it)."""
+    return db.execute("""SELECT 1 FROM order_events e WHERE e.account=? AND e.book=? AND e.hold=?
+        AND e.revision=(SELECT max(revision) FROM order_events WHERE account=e.account AND client=e.client)""",
+                      (account, book, hold)).fetchone() is not None
+
+
 def policy_locked(db):
     """The first trade anywhere locks D2 forever, including trades in later deleted archives."""
     return db.execute('SELECT EXISTS (SELECT 1 FROM trades) OR '
@@ -564,9 +655,11 @@ def append_policy(db, command, method, binding, recorded):
 
 
 def reject_existing(db, account, command):
-    for table in _EVENTS + ('archives', 'restores', 'deletions'):
+    for table in _EVENTS + ('archives', 'restores', 'deletions', 'order_events'):
         if db.execute(f'SELECT 1 FROM {table} WHERE account=? AND command=?', (account, command)).fetchone():
             raise ValueError('command ID conflict')
+    if db.execute('SELECT 1 FROM orders WHERE account=? AND client=?', (account, command)).fetchone():
+        raise ValueError('command ID conflict')
 
 
 def retry(previous, kind, hold, binding, bot, asset, scale, units):
