@@ -1,7 +1,7 @@
 import unittest
 from fractions import Fraction
 
-from backend.lots import Lot
+from backend.lots import CostMethod, Lot, take
 from backend.time_us import Instant
 
 
@@ -44,3 +44,29 @@ class LotTests(unittest.TestCase):
                     dict(lot_id=('stream', 1, -1)), dict(acquired_us=-1)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.lot(**bad)
+
+    def test_take_orders_by_method_and_conserves_exact_basis(self):
+        early = self.lot(lot_id=('stream', 2, 0), units=2, acquired_us=Instant(5), basis=Fraction(2))
+        late = self.lot(lot_id=('stream', 3, 0), units=2, acquired_us=Instant(1), basis=Fraction(7))
+        rows = (early, late)  # acquisition time, not journal order, decides FIFO
+        expected = {CostMethod.FIFO: ([(3, 2, 7)], [(2, 2, 2)]),
+                    CostMethod.LIFO: ([(2, 2, 2)], [(3, 2, 7)]),
+                    CostMethod.AVERAGE: ([(3, 2, Fraction(9, 2))], [(2, 2, Fraction(9, 2))])}
+        for method, (taken_rows, kept_rows) in expected.items():
+            with self.subTest(method=method):
+                taken, kept = take(rows, 2, method)
+                self.assertEqual([(l.lot_id[1], l.units, l.basis) for l in taken], taken_rows)
+                self.assertEqual([(l.lot_id[1], l.units, l.basis) for l in kept], kept_rows)
+                self.assertEqual(sum(l.basis for l in taken + kept), 9)
+        taken, kept = take(rows, 3, CostMethod.AVERAGE)
+        self.assertEqual(([l.basis for l in taken], [l.basis for l in kept]),
+                         ([Fraction(9, 2), Fraction(9, 4)], [Fraction(9, 4)]))
+        unknown = (early, self.lot(lot_id=('stream', 4, 0), basis=None, basis_asset=None))
+        taken, kept = take(unknown, 4, CostMethod.AVERAGE)
+        self.assertEqual([l.basis for l in taken], [None, Fraction(1)])  # unknown pool keeps per-lot basis
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            take(rows, 1, None)
+        self.assertEqual(take((early,), 1, None)[0][0].units, 1)
+        for units in (0, 5, True):
+            with self.subTest(units=units), self.assertRaises(ValueError):
+                take(rows, units, CostMethod.FIFO)

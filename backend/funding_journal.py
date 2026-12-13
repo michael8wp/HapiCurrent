@@ -1,24 +1,32 @@
-"""Immutable post-opening events: manual funding and returns, bot and parent holds and releases.
+"""Immutable post-opening events: funding, returns, holds, releases and paper trade fills.
 
-Every event shares the book stream after opening sequence 1 and posts two balanced legs.
-Lots move with their units; no event realizes P&L or selects among several lots.
+Every event shares the book stream after opening sequence 1 and posts balanced legs.
+Internal moves carry lots and basis without realizing P&L; only trade disposals realize.
+Selection among several lots follows the one workspace-wide cost policy, locked by the first trade
+in any book.
 """
 
 import json
 from dataclasses import astuple, dataclass, field
+from fractions import Fraction
 
 from backend.allocations import AssetAllocation, BotShare
 from backend.capabilities import Scope
 from backend.journal_order import JournalEvent
-from backend.lots import Lot
+from backend.lots import CostMethod, Lot, pooled_basis, take
 from backend.paper_journal import Posting, Transaction
+from backend.performance import TradeFill
 from backend.time_us import Instant
 
 _FUNDING = ('account book command seq binding bot asset scale units received_us processed_us '
             'received_ns processed_ns')
 _HOLDS = ('account book command seq kind hold binding bot asset scale units received_us processed_us '
           'received_ns processed_ns')
-_TABLES = ('funding', 'holds', 'parent_events')
+_V5_TABLES = ('funding', 'holds', 'parent_events')
+_EVENTS = _V5_TABLES + ('trades',)
+_TRADES = ('account book command seq execution bot side base base_scale base_units quote quote_scale '
+           'quote_units fee_units fee_asset executed_us executed_ns received_us processed_us '
+           'received_ns processed_ns')
 _PARENT_KINDS = {'return': 'return', 'parent_hold': 'hold', 'parent_release': 'release'}
 
 
@@ -120,13 +128,58 @@ def upgrade_parent(db):
                    "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
     for table in ('funding', 'holds'):
         db.execute(f'DROP TRIGGER next_seq_{table}')
-    order_triggers(db, _TABLES)
+    order_triggers(db, _V5_TABLES)
     db.execute("""CREATE TRIGGER release_matches_parent_hold BEFORE INSERT ON parent_events
         WHEN NEW.kind='release' AND NOT EXISTS (SELECT 1 FROM parent_events WHERE account=NEW.account
             AND book=NEW.book AND kind='hold' AND command=NEW.hold AND asset=NEW.asset
             AND scale=NEW.scale AND units=NEW.units)
         BEGIN SELECT RAISE(ABORT,'release without matching hold'); END""")
     db.execute('PRAGMA user_version=5')
+
+
+def upgrade_trades(db):
+    """v5 -> v6 under BEGIN IMMEDIATE: paper fills in the stream and one global lockable cost policy."""
+    expected = {f'prevent_{op}_{t}' for op in ('UPDATE', 'DELETE') for t in _V5_TABLES}
+    expected |= {f'next_seq_{t}' for t in _V5_TABLES} | {'release_matches_parent_hold'}
+    if (not expected.issubset(_triggers(db)) or _columns(db, 'funding') != _FUNDING.split()
+            or _columns(db, 'holds') != _HOLDS.split() or _columns(db, 'parent_events') != _HOLDS.split()):
+        raise ValueError('unexpected parent journal layout')
+    db.execute("""CREATE TABLE trades (
+        account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL,
+        seq INTEGER NOT NULL CHECK(seq >= 2), execution TEXT NOT NULL, bot TEXT,
+        side TEXT NOT NULL CHECK(side IN ('buy','sell')),
+        base TEXT NOT NULL, base_scale INTEGER NOT NULL, base_units TEXT NOT NULL,
+        quote TEXT NOT NULL, quote_scale INTEGER NOT NULL, quote_units TEXT NOT NULL,
+        fee_units TEXT, fee_asset TEXT, executed_us INTEGER NOT NULL,
+        executed_ns INTEGER CHECK(executed_ns IS NULL OR executed_ns BETWEEN 0 AND 999),
+        received_us INTEGER NOT NULL, processed_us INTEGER NOT NULL,
+        received_ns INTEGER NOT NULL CHECK(received_ns BETWEEN 0 AND 999),
+        processed_ns INTEGER NOT NULL CHECK(processed_ns BETWEEN 0 AND 999),
+        CHECK(base != quote),
+        PRIMARY KEY(account,book,seq), UNIQUE(account,command), UNIQUE(account,execution),
+        FOREIGN KEY(account,book) REFERENCES openings(account,book))""")
+    # Database-wide history: no account or book. Its command IDs are their own namespace.
+    db.execute("""CREATE TABLE cost_policies (
+        command TEXT NOT NULL UNIQUE, revision INTEGER PRIMARY KEY CHECK(revision >= 1),
+        method TEXT NOT NULL CHECK(method IN ('fifo','lifo','average')), binding TEXT NOT NULL,
+        recorded_us INTEGER NOT NULL, recorded_ns INTEGER NOT NULL CHECK(recorded_ns BETWEEN 0 AND 999))""")
+    for table in ('trades', 'cost_policies'):
+        for op in ('UPDATE', 'DELETE'):
+            db.execute(f"CREATE TRIGGER prevent_{op}_{table} BEFORE {op} ON {table} "
+                       "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+    for table in _V5_TABLES:
+        db.execute(f'DROP TRIGGER next_seq_{table}')
+    order_triggers(db, _EVENTS)
+    db.execute("""CREATE TRIGGER policy_order BEFORE INSERT ON cost_policies
+        WHEN NEW.revision != 1 + (SELECT count(*) FROM cost_policies)
+        BEGIN SELECT RAISE(ABORT,'invalid policy order'); END""")
+    db.execute("""CREATE TRIGGER policy_locked BEFORE INSERT ON cost_policies
+        WHEN EXISTS (SELECT 1 FROM trades)
+        BEGIN SELECT RAISE(ABORT,'cost policy locked'); END""")
+    db.execute("""CREATE TRIGGER trade_requires_policy BEFORE INSERT ON trades
+        WHEN NOT EXISTS (SELECT 1 FROM cost_policies)
+        BEGIN SELECT RAISE(ABORT,'cost policy required'); END""")
+    db.execute('PRAGMA user_version=6')
 
 
 def legs(kind, bot):
@@ -156,29 +209,45 @@ class Journal:
     holds: dict = field(default_factory=dict)
     released: set = field(default_factory=set)
     bots: dict = field(default_factory=dict)
+    method: CostMethod | None = None
+    policies: list = field(default_factory=list)
+    executions: dict = field(default_factory=dict)
+    realized: list = field(default_factory=list)
 
 
-def _move(lots, source, target, asset, units):
-    rows = lots.get((source, asset), ())
-    if len(rows) > 1:
-        raise ValueError('ambiguous lot selection')
-    if not rows or rows[0].units < units:
+def _add(lots, ledger, asset, rows):
+    existing = {lot.lot_id: lot for lot in lots.get((ledger, asset), ())}
+    for lot in rows:
+        previous = existing.get(lot.lot_id)
+        existing[lot.lot_id] = lot if previous is None else previous.merge(lot)
+    lots[(ledger, asset)] = tuple(sorted(existing.values(), key=lambda lot: lot.lot_id))
+
+
+def _take(journal, ledger, asset, units):
+    rows = journal.lots.get((ledger, asset), ())
+    if sum(lot.units for lot in rows) < units:
         raise ValueError('invalid allocation history')
-    moved, rest = rows[0].split(units)
-    if rest is None:
-        del lots[(source, asset)]
+    taken, remaining = take(rows, units, journal.method)
+    if remaining:
+        journal.lots[(ledger, asset)] = tuple(sorted(remaining, key=lambda lot: lot.lot_id))
     else:
-        lots[(source, asset)] = (rest,)
-    existing = {lot.lot_id: lot for lot in lots.get((target, asset), ())}
-    previous = existing.get(moved.lot_id)
-    existing[moved.lot_id] = moved if previous is None else previous.merge(moved)
-    lots[(target, asset)] = tuple(sorted(existing.values(), key=lambda lot: lot.lot_id))
+        del journal.lots[(ledger, asset)]
+    return taken
+
+
+def _move(journal, source, target, asset, units):
+    _add(journal.lots, target, asset, _take(journal, source, asset, units))
+
+
+def free_units(journal, bot, asset):
+    ledger = 'available' if bot is None else 'bot:' + bot
+    return sum(lot.units for lot in journal.lots.get((ledger, asset), ()))
 
 
 def _apply(journal, kind, command, hold, binding, tx, bot):
     """bot is None for parent holds and releases, which never touch bot ledgers."""
     first, second = tx.postings
-    _move(journal.lots, first.ledger_account, second.ledger_account, first.asset, second.units)
+    _move(journal, first.ledger_account, second.ledger_account, first.asset, second.units)
     key = (bot, first.asset, first.decimal_places, second.units)
     if kind == 'fund':
         journal.bots.setdefault(first.asset, {}).setdefault(bot, None)
@@ -191,10 +260,71 @@ def _apply(journal, kind, command, hold, binding, tx, bot):
     journal.history[command] = (kind, hold, binding, tx)
 
 
+def trade_transaction(event, fill):
+    owner = 'available' if fill.bot_id is None else 'bot:' + fill.bot_id
+    sign = 1 if fill.side == 'buy' else -1
+    rows = [Posting(owner, fill.base, fill.base_places, sign * fill.base_units),
+            Posting('market', fill.base, fill.base_places, -sign * fill.base_units),
+            Posting(owner, fill.quote, fill.quote_places, -sign * fill.quote_units),
+            Posting('market', fill.quote, fill.quote_places, sign * fill.quote_units)]
+    for asset, places in ((fill.base, fill.base_places), (fill.quote, fill.quote_places)):
+        if fill.fee_in(asset):
+            rows += [Posting(owner, asset, places, -fill.fee_in(asset)), Posting('fees', asset, places, fill.fee_in(asset))]
+    return Transaction(event, tuple(rows))
+
+
+def trade_need(fill):
+    """(asset, units) the owner must hold free before the fill."""
+    if fill.side == 'buy':
+        return fill.quote, fill.quote_units + fill.fee_in(fill.quote)
+    return fill.base, fill.base_units + fill.fee_in(fill.base)
+
+
+def _apply_trade(journal, command, fill, tx):
+    if journal.method is None:
+        raise ValueError('cost_policy_required')
+    if fill.fee_asset is not None and fill.fee_asset not in (fill.base, fill.quote):
+        raise ValueError('unsupported_fee_asset')
+    for asset, places in ((fill.base, fill.base_places), (fill.quote, fill.quote_places)):
+        if journal.scales.setdefault(asset, places) != places:
+            raise ValueError('invalid allocation history')
+    owner = 'available' if fill.bot_id is None else 'bot:' + fill.bot_id
+    stream, seq = tx.event.stream_id, tx.event.sequence
+    when = (fill.executed_us, fill.executed_remainder_ns)
+    asset, units = trade_need(fill)
+    taken = _take(journal, owner, asset, units)
+    if fill.side == 'buy':
+        received = fill.base_units - fill.fee_in(fill.base)
+        if received <= 0:
+            raise ValueError('invalid fee')
+        basis = Fraction(units) if fill.fee_known else None
+        _add(journal.lots, owner, fill.base, (Lot((stream, seq, 0), fill.base, fill.base_places, received, *when,
+                                                  basis, fill.quote if basis is not None else None),))
+    else:
+        proceeds = fill.quote_units - fill.fee_in(fill.quote)
+        if proceeds < 0:
+            raise ValueError('invalid fee')
+        if proceeds:
+            _add(journal.lots, owner, fill.quote, (Lot((stream, seq, 2), fill.quote, fill.quote_places,
+                                                       proceeds, *when),))
+        basis, basis_asset = pooled_basis(taken)
+        known = fill.fee_known and basis is not None and basis_asset == fill.quote
+        journal.realized.append((fill.bot_id, fill.base, fill.quote, proceeds - basis if known else None))
+    if fill.bot_id is not None:
+        for asset in (fill.base, fill.quote):
+            journal.bots.setdefault(asset, {}).setdefault(fill.bot_id, None)
+    journal.executions[fill.execution_id] = command
+    journal.history[command] = ('trade', fill.execution_id, fill, tx)
+
+
 def replay(db, opening):
     """Fold every event in sequence order; any gap, overdraft or mismatch fails closed."""
     event = opening.event
     journal = Journal(opening, {p.asset: p.decimal_places for p in opening.balances})
+    # The one global policy; before the first trade anywhere no event depends on the method.
+    for command, method, binding_text in db.execute('SELECT command,method,binding FROM cost_policies ORDER BY revision'):
+        journal.policies.append((command, CostMethod(method), binding_text))
+        journal.method = CostMethod(method)
     postings = opening.transaction.postings if opening.transaction else ()
     for idx, p in enumerate(postings):
         if p.ledger_account == 'available':
@@ -214,9 +344,23 @@ def replay(db, opening):
                          SELECT seq,CASE kind WHEN 'return' THEN 'return' ELSE 'parent_' || kind END,
                                 command,hold,binding,bot,asset,scale,units,
                                 received_us,processed_us,received_ns,processed_ns
-                         FROM parent_events WHERE account=? AND book=? ORDER BY 1""",
-                      (opening.account_id, opening.book_id) * 3)
-    for expected, row in enumerate(rows, start=2):
+                         FROM parent_events WHERE account=? AND book=?""",
+                      (opening.account_id, opening.book_id) * 3).fetchall()
+    rows += [(row[3], 'trade') + row for row in db.execute(
+        f"SELECT {','.join(_TRADES.split())} FROM trades WHERE account=? AND book=?",
+        (opening.account_id, opening.book_id))]
+    for expected, row in enumerate(sorted(rows, key=lambda r: r[0]), start=2):
+        if row[1] == 'trade':
+            (_, _, account, book, command, seq, execution, bot, side, base, bs, bu, quote, qs, qu,
+             fee, fee_asset, executed, en, received, processed, rn, pn) = row
+            if seq != expected or any(t is not None and (len(t) > 128 or str(int(t)) != t) for t in (bu, qu, fee)):
+                raise ValueError('invalid allocation history')
+            fill = TradeFill(account, book, bot, execution, side, base, bs, int(bu), quote, qs, int(qu),
+                             None if fee is None else int(fee), fee_asset, Instant(executed), en)
+            tx_event = JournalEvent(event.stream_id, seq, command, Instant(received), Instant(processed),
+                                    received_remainder_ns=rn, processed_remainder_ns=pn)
+            _apply_trade(journal, command, fill, trade_transaction(tx_event, fill))
+            continue
         seq, kind, command, hold, binding, bot, symbol, scale, text, received, processed, rn, pn = row
         if (seq != expected or symbol not in journal.scales or scale != journal.scales[symbol]
                 or len(text) > 128 or str(int(text)) != text):
@@ -274,8 +418,33 @@ def append(db, journal, kind, command, hold, binding, bot, asset, scale, units, 
     return tx
 
 
+def append_trade(db, journal, command, fill, received, processed):
+    opening = journal.opening
+    event = JournalEvent(opening.event.stream_id, len(journal.history) + 2, command,
+                         received.instant, processed.instant,
+                         received_remainder_ns=received.remainder_ns,
+                         processed_remainder_ns=processed.remainder_ns)
+    tx = trade_transaction(event, fill)
+    _apply_trade(journal, command, fill, tx)  # Lot and policy checks fail before any insert.
+    fee = None if fill.fee_units is None else str(fill.fee_units)
+    db.execute(f"INSERT INTO trades ({','.join(_TRADES.split())}) VALUES ({','.join('?' * 21)})", (
+        opening.account_id, opening.book_id, command, event.sequence, fill.execution_id, fill.bot_id,
+        fill.side, fill.base, fill.base_places, str(fill.base_units), fill.quote, fill.quote_places,
+        str(fill.quote_units), fee, fill.fee_asset, fill.executed_us.unix_us, fill.executed_remainder_ns,
+        received.instant.unix_us, processed.instant.unix_us, received.remainder_ns, processed.remainder_ns))
+    return tx
+
+
+def append_policy(db, command, method, binding, recorded):
+    """Append the next global revision; triggers reject it once any book has a trade."""
+    revision = db.execute('SELECT count(*) FROM cost_policies').fetchone()[0] + 1
+    db.execute('INSERT INTO cost_policies VALUES (?,?,?,?,?,?)', (
+        command, revision, method.value, binding, recorded.instant.unix_us, recorded.remainder_ns))
+    return revision
+
+
 def reject_existing(db, account, command):
-    for table in _TABLES:
+    for table in _EVENTS:
         if db.execute(f'SELECT 1 FROM {table} WHERE account=? AND command=?', (account, command)).fetchone():
             raise ValueError('command ID conflict')
 

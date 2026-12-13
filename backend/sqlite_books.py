@@ -7,6 +7,7 @@ from pathlib import Path
 from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
+from backend.performance import CostMethod, CostPolicy, TradeFill, report
 from backend.clocks import Clock
 from backend.journal_order import JournalEvent
 from backend.paper_books import BookRegistry, OpeningSnapshot
@@ -24,7 +25,7 @@ class SQLiteBooks:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 5:
+            if version == 6:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -40,9 +41,12 @@ class SQLiteBooks:
             if version == 3:
                 funding.upgrade_holds(db)
                 version = 4
-            if version != 4:
+            if version == 4:
+                funding.upgrade_parent(db)
+                version = 5
+            if version != 5:
                 raise ValueError("not an empty or supported paper journal")
-            funding.upgrade_parent(db)
+            funding.upgrade_trades(db)
 
     @staticmethod
     def _create_v1(db):
@@ -153,7 +157,7 @@ class SQLiteBooks:
             return funding.holding(self._journal(db, (account_id, book_id)), asset)
 
     def lots(self, account_id, book_id, asset):
-        """Lots per ledger for one asset. Basis None is unknown; no cost policy is applied."""
+        """Lots per ledger for one asset. Basis None is unknown, never zero."""
         with closing(self._connect()) as db, db:
             db.execute('BEGIN')
             return funding.lots(self._journal(db, (account_id, book_id)), asset)
@@ -319,3 +323,85 @@ class SQLiteBooks:
             processed = self._clock.wall()
             return funding.append(db, journal, 'parent_release', command_id, request.hold_id, bound, *original,
                                   received, processed)
+
+    def set_cost_policy(self, method, *, command_id, initiator):
+        """Select the one cost method for every book and bot. Free until any book records a trade.
+
+        Policy command IDs form their own database-wide namespace, separate from account events.
+        """
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        if not isinstance(method, CostMethod) or type(command_id) is not str or not command_id.strip():
+            raise ValueError('invalid cost policy')
+        bound = funding.binding(initiator)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            locked = db.execute('SELECT 1 FROM trades LIMIT 1').fetchone() is not None
+            previous = db.execute('SELECT revision,method,binding FROM cost_policies WHERE command=?',
+                                  (command_id,)).fetchone()
+            if previous is not None:
+                if previous[1:] != (method.value, bound):
+                    raise ValueError('command ID conflict')
+                return CostPolicy(method, previous[0], locked)
+            if locked:
+                raise ValueError('cost_policy_locked')
+            return CostPolicy(method, funding.append_policy(db, command_id, method, bound, self._clock.wall()), False)
+
+    def cost_policy(self):
+        """The current global policy, or None until the user selects one."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            row = db.execute('SELECT revision,method FROM cost_policies ORDER BY revision DESC LIMIT 1').fetchone()
+            if row is None:
+                return None
+            locked = db.execute('SELECT 1 FROM trades LIMIT 1').fetchone() is not None
+            return CostPolicy(CostMethod(row[1]), row[0], locked)
+
+    def record_trade(self, fill, *, command_id, selected_book):
+        """Internal paper fill contract for EX-04: no executor, route, venue access or live mode.
+
+        A retried command or execution with an identical fill returns the original transaction.
+        """
+        if not isinstance(fill, TradeFill) or selected_book != (fill.account_id, fill.book_id) \
+                or type(command_id) is not str:
+            raise ValueError('invalid trade scope')
+        received = self._clock.wall()
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            previous = journal.history.get(command_id)
+            if previous is not None:
+                if previous[0] != 'trade' or previous[2] != fill:
+                    raise ValueError('command ID conflict')
+                return previous[3]
+            if fill.execution_id in journal.executions:
+                _, _, original, tx = journal.history[journal.executions[fill.execution_id]]
+                if original != fill:
+                    raise ValueError('execution ID conflict')
+                return tx
+            if db.execute('SELECT 1 FROM trades WHERE account=? AND execution=?',
+                          (fill.account_id, fill.execution_id)).fetchone():
+                raise ValueError('execution ID conflict')
+            self._new_command(db, journal, fill.account_id, command_id)
+            if journal.method is None:
+                raise ValueError('cost_policy_required')
+            for asset, places in ((fill.base, fill.base_places), (fill.quote, fill.quote_places)):
+                if self._scales.get(asset) != places or journal.scales.get(asset, places) != places:
+                    raise ValueError('asset scale changed')
+            if fill.fee_asset is not None and fill.fee_asset not in (fill.base, fill.quote):
+                raise ValueError('unsupported_fee_asset')
+            asset, units = funding.trade_need(fill)
+            if units > funding.free_units(journal, fill.bot_id, asset):
+                raise ValueError('insufficient_free_units')
+            processed = self._clock.wall()
+            return funding.append_trade(db, journal, command_id, fill, received, processed)
+
+    def performance(self, account_id, book_id, *, quote, marks, as_of, max_age_us):
+        """Simulation reporting only. Uses the explicit as-of instant and marks, never the clock."""
+        marks = tuple(marks)
+        report({}, [], {}, quote=quote, marks=marks, as_of=as_of, max_age_us=max_age_us)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            journal = self._journal(db, (account_id, book_id))
+        return report(journal.lots, journal.realized, journal.scales, quote=quote, marks=marks,
+                      as_of=as_of, max_age_us=max_age_us)

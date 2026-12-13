@@ -193,13 +193,15 @@ class HoldJournalTests(unittest.TestCase):
 
     def test_upgrade_real_v3_layout_preserves_funding_and_adds_holds(self):
         with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('DROP TABLE cost_policies')
+            db.execute('DROP TABLE trades')
             db.execute('DROP TABLE parent_events')
             db.execute('DROP TABLE holds')
             db.execute('DROP TRIGGER next_seq_funding')
             db.execute('PRAGMA user_version=3')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (5,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (6,))
         self.assertEqual(self.state(migrated).bots, (BotShare('bot', 60, 0), BotShare('other', 30, 0)))
         self.assertEqual(self.hold(store=migrated).event.sequence, 4)
 

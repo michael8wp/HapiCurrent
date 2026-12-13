@@ -231,6 +231,8 @@ class ParentMoveTests(unittest.TestCase):
     def test_upgrade_real_v4_layout_preserves_events(self):
         self.hold(units=10)
         with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('DROP TABLE cost_policies')
+            db.execute('DROP TABLE trades')
             db.execute('DROP TABLE parent_events')
             for table in ('funding', 'holds'):
                 db.execute(f'DROP TRIGGER next_seq_{table}')
@@ -238,13 +240,15 @@ class ParentMoveTests(unittest.TestCase):
             db.execute('PRAGMA user_version=4')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (5,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (6,))
         self.assertEqual(self.state(migrated).bots, (BotShare('bot', 40, 10), BotShare('other', 20, 0)))
         self.assertEqual(self.parent_hold(store=migrated).event.sequence, 5)
         self.assertEqual(self.give_back(store=migrated).event.sequence, 6)
 
     def test_malformed_v4_does_not_advance(self):
         with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute('DROP TABLE cost_policies')
+            db.execute('DROP TABLE trades')
             db.execute('DROP TABLE parent_events')
             db.execute('DROP TRIGGER prevent_DELETE_holds')
             db.execute('PRAGMA user_version=4')

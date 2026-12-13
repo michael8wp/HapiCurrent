@@ -1,6 +1,7 @@
-"""Lot provenance for internal moves. Splitting a lot never realizes trading P&L."""
+"""Lot provenance and cost-method selection. Internal moves never realize trading P&L."""
 
 from dataclasses import dataclass, replace
+from enum import Enum
 from fractions import Fraction
 import re
 
@@ -15,8 +16,8 @@ def _asset(value) -> bool:
 class Lot:
     """Units keep their source posting key and acquisition time across internal moves.
 
-    Basis is an exact rational amount of basis_asset; None means unknown, never zero.
-    No cost method or lot selection policy is implied (PB-04, D2).
+    Basis is an exact rational count of basis_asset atomic units; None means unknown, never zero.
+    Selection among several lots follows the workspace's one CostMethod (see take).
     """
 
     lot_id: tuple[str, int, int]
@@ -67,3 +68,55 @@ class Lot:
             raise ValueError('ambiguous lot merge')
         basis = None if self.basis is None else self.basis + other.basis
         return replace(self, units=self.units + other.units, basis=basis)
+
+
+class CostMethod(Enum):
+    FIFO = 'fifo'
+    LIFO = 'lifo'
+    AVERAGE = 'average'
+
+
+def acquisition_order(lot: Lot) -> tuple:
+    """Acquisition instant, then journal position. Unknown remainder sorts as 0."""
+    return lot.acquired_us.unix_us, lot.acquired_remainder_ns or 0, lot.lot_id
+
+
+def pooled_basis(rows) -> tuple[Fraction | None, str | None]:
+    """Total basis when every lot's basis is known in one asset; otherwise (None, None)."""
+    assets = {lot.basis_asset for lot in rows}
+    if not rows or None in assets or len(assets) != 1:
+        return None, None
+    return sum((lot.basis for lot in rows), Fraction(0)), assets.pop()
+
+
+def take(rows, units: int, method: CostMethod | None) -> tuple[tuple[Lot, ...], tuple[Lot, ...]]:
+    """Split units out of one ledger's lots; returns (taken, remaining) without realizing P&L.
+
+    FIFO and LIFO pick by acquisition order. AVERAGE picks quantity in FIFO order and first
+    restates every lot in the pool to the pool's exact average basis per unit. Without a
+    method only a single lot can be taken from.
+    """
+    rows = tuple(rows)
+    total = sum(lot.units for lot in rows)
+    if type(units) is not int or not 0 < units <= total:
+        raise ValueError('insufficient lot units')
+    if method is None and len(rows) > 1:
+        raise ValueError('ambiguous lot selection')
+    if method is not None and not isinstance(method, CostMethod):
+        raise ValueError('invalid cost method')
+    ordered = sorted(rows, key=acquisition_order, reverse=method is CostMethod.LIFO)
+    if method is CostMethod.AVERAGE:
+        pool, _ = pooled_basis(rows)
+        if pool is not None:
+            ordered = [replace(lot, basis=pool * lot.units / total) for lot in ordered]
+    taken, remaining, need = [], [], units
+    for lot in ordered:
+        if not need:
+            remaining.append(lot)
+            continue
+        part, rest = lot.split(min(need, lot.units))
+        taken.append(part)
+        need -= part.units
+        if rest is not None:
+            remaining.append(rest)
+    return tuple(taken), tuple(remaining)
