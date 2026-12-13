@@ -55,6 +55,11 @@ class FundingJournalTests(unittest.TestCase):
 
     def test_upgrade_real_v2_layout_preserves_opening(self):
         with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute('DROP TABLE IF EXISTS archives')
+            db.execute('DROP TABLE IF EXISTS restores')
+            db.execute('DROP TABLE IF EXISTS deletions')
+            for table in ('funding', 'holds', 'parent_events', 'trades'):
+                db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
             db.execute('DROP TABLE IF EXISTS cost_policies')
             db.execute('DROP TABLE IF EXISTS trades')
             db.execute('DROP TABLE IF EXISTS parent_events')
@@ -63,7 +68,7 @@ class FundingJournalTests(unittest.TestCase):
             db.execute('PRAGMA user_version=2')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (6,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
         self.assertEqual(migrated.open(self.opening), self.original)
         self.assertEqual(self.fund(store=migrated).event.sequence, 2)
 

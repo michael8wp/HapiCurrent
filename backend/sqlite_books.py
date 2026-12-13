@@ -1,5 +1,7 @@
 """SQLite paper journal. Each account/book pair starts its own stream."""
 
+import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -7,6 +9,7 @@ from pathlib import Path
 from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
+from backend.archives import Archive, Deletion, DeletionWarning, Restoration
 from backend.performance import CostMethod, CostPolicy, TradeFill, report
 from backend.clocks import Clock
 from backend.journal_order import JournalEvent
@@ -25,7 +28,7 @@ class SQLiteBooks:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 6:
+            if version == 7:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -44,9 +47,12 @@ class SQLiteBooks:
             if version == 4:
                 funding.upgrade_parent(db)
                 version = 5
-            if version != 5:
+            if version == 5:
+                funding.upgrade_trades(db)
+                version = 6
+            if version != 6:
                 raise ValueError("not an empty or supported paper journal")
-            funding.upgrade_trades(db)
+            funding.upgrade_archives(db)
 
     @staticmethod
     def _create_v1(db):
@@ -123,32 +129,36 @@ class SQLiteBooks:
     def open(self, request: OpenPaperBook) -> OpeningSnapshot:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            funding.reject_existing(db, request.account_id, request.command_id)
-            previous = db.execute("SELECT payload FROM openings WHERE account=? AND command=?",
-                                  (request.account_id, request.command_id)).fetchone()
-            if previous is not None:
-                if OpenPaperBook.model_validate_json(previous[0]) != request:
-                    raise ValueError("command ID conflict")
-                original = self._read(db, request.account_id, request.book_id)
-                if original is None:
-                    raise ValueError("missing journal entry")
-                return original
-            if self._read(db, request.account_id, request.book_id) is not None:
-                raise ValueError("book already open")
-            candidate = BookRegistry(self.path.parent, self._clock, self._scales).open(request)
-            event = candidate.event
-            rows = candidate.transaction.postings if candidate.transaction else ()
-            db.execute("""INSERT INTO openings (account, book, command, stream, seq, received_us,
-                        processed_us, payload, row_count, received_remainder_ns, processed_remainder_ns)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
-                request.account_id, request.book_id, request.command_id, event.stream_id,
-                event.sequence, event.received_time_us.unix_us, event.processed_time_us.unix_us,
-                request.model_dump_json(), len(rows), event.received_remainder_ns,
-                event.processed_remainder_ns))
-            db.executemany("INSERT INTO postings VALUES (?,?,?,?,?,?)", (
-                (event.stream_id, idx, p.ledger_account, p.asset, p.decimal_places, str(p.units))
-                for idx, p in enumerate(rows)))
-            return candidate
+            return self._open(db, request)
+
+    def _open(self, db, request):
+        self._not_deleted(db, request.account_id, request.book_id)
+        funding.reject_existing(db, request.account_id, request.command_id)
+        previous = db.execute("SELECT payload FROM openings WHERE account=? AND command=?",
+                              (request.account_id, request.command_id)).fetchone()
+        if previous is not None:
+            if OpenPaperBook.model_validate_json(previous[0]) != request:
+                raise ValueError("command ID conflict")
+            original = self._read(db, request.account_id, request.book_id)
+            if original is None:
+                raise ValueError("missing journal entry")
+            return original
+        if self._read(db, request.account_id, request.book_id) is not None:
+            raise ValueError("book already open")
+        candidate = BookRegistry(self.path.parent, self._clock, self._scales).open(request)
+        event = candidate.event
+        rows = candidate.transaction.postings if candidate.transaction else ()
+        db.execute("""INSERT INTO openings (account, book, command, stream, seq, received_us,
+                    processed_us, payload, row_count, received_remainder_ns, processed_remainder_ns)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
+            request.account_id, request.book_id, request.command_id, event.stream_id,
+            event.sequence, event.received_time_us.unix_us, event.processed_time_us.unix_us,
+            request.model_dump_json(), len(rows), event.received_remainder_ns,
+            event.processed_remainder_ns))
+        db.executemany("INSERT INTO postings VALUES (?,?,?,?,?,?)", (
+            (event.stream_id, idx, p.ledger_account, p.asset, p.decimal_places, str(p.units))
+            for idx, p in enumerate(rows)))
+        return candidate
 
     def allocation(self, account_id, book_id, asset):
         """Parent free, bot free and bot held units for one asset; totals count each unit once."""
@@ -172,6 +182,32 @@ class SQLiteBooks:
         funding.reject_existing(db, account, command_id)
         if db.execute('SELECT 1 FROM openings WHERE account=? AND command=?', (account, command_id)).fetchone():
             raise ValueError('command ID conflict')
+        if self._archived(db, account, journal.opening.book_id) is not None:
+            raise ValueError('book_archived')
+
+    _ARCHIVE = 'SELECT account,book,command,seq,successor,archived_us,archived_ns FROM archives a '
+
+    @classmethod
+    def _archived(cls, db, account, book):
+        """The book's current archive (one not restored), or None while active."""
+        row = db.execute(cls._ARCHIVE + 'WHERE account=? AND book=? AND NOT EXISTS (SELECT 1 FROM restores r '
+                         'WHERE r.account=a.account AND r.archive=a.command)', (account, book)).fetchone()
+        return None if row is None else Archive(*row[:5], Instant(row[5]), row[6])
+
+    @classmethod
+    def _archive_command(cls, db, account, command):
+        row = db.execute(cls._ARCHIVE + 'WHERE account=? AND command=?', (account, command)).fetchone()
+        return Archive(*row[:5], Instant(row[5]), row[6])
+
+    @staticmethod
+    def _deletion(db, account, book):
+        row = db.execute('SELECT account,book,command,archive,seq,trades,deleted_us,deleted_ns FROM deletions '
+                         'WHERE account=? AND book=?', (account, book)).fetchone()
+        return None if row is None else Deletion(*row[:6], Instant(row[6]), row[7])
+
+    def _not_deleted(self, db, account, book):
+        if self._deletion(db, account, book) is not None:
+            raise ValueError('book_deleted')
 
     def _holding(self, journal, asset):
         holding = funding.holding(journal, asset)
@@ -336,7 +372,7 @@ class SQLiteBooks:
         bound = funding.binding(initiator)
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            locked = db.execute('SELECT 1 FROM trades LIMIT 1').fetchone() is not None
+            locked = funding.policy_locked(db)
             previous = db.execute('SELECT revision,method,binding FROM cost_policies WHERE command=?',
                                   (command_id,)).fetchone()
             if previous is not None:
@@ -354,7 +390,7 @@ class SQLiteBooks:
             row = db.execute('SELECT revision,method FROM cost_policies ORDER BY revision DESC LIMIT 1').fetchone()
             if row is None:
                 return None
-            locked = db.execute('SELECT 1 FROM trades LIMIT 1').fetchone() is not None
+            locked = funding.policy_locked(db)
             return CostPolicy(CostMethod(row[1]), row[0], locked)
 
     def record_trade(self, fill, *, command_id, selected_book):
@@ -405,3 +441,156 @@ class SQLiteBooks:
             journal = self._journal(db, (account_id, book_id))
         return report(journal.lots, journal.realized, journal.scales, quote=quote, marks=marks,
                       as_of=as_of, max_age_us=max_age_us)
+
+    def archive(self, account_id, book_id, *, command_id, initiator, successor=None):
+        """Manual reset: close one book (run) and optionally open a fresh successor book atomically.
+
+        History stays readable and is never edited or deleted. Open holds block archival so no
+        reservation is orphaned. No balances carry over; the successor opening is explicit.
+        """
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        if type(command_id) is not str or not command_id.strip() or command_id != command_id.strip():
+            raise ValueError('invalid archive command')
+        if successor is not None and (not isinstance(successor, OpenPaperBook)
+                                      or successor.account_id != account_id or successor.book_id == book_id):
+            raise ValueError('invalid successor')
+        bound = json.dumps([initiator.value, None if successor is None else successor.model_dump_json()])
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT book,binding FROM archives WHERE account=? AND command=?',
+                                  (account_id, command_id)).fetchone()
+            if previous is not None:
+                if previous != (book_id, bound):
+                    raise ValueError('command ID conflict')
+                return self._archive_command(db, account_id, command_id)
+            self._not_deleted(db, account_id, book_id)
+            journal = self._journal(db, (account_id, book_id))
+            if self._archived(db, account_id, book_id) is not None:
+                raise ValueError('book_archived')
+            self._new_command(db, journal, account_id, command_id)
+            if set(journal.holds) - journal.released:
+                raise ValueError('open_holds')
+            if successor is not None:
+                if successor.command_id == command_id:
+                    raise ValueError('command ID conflict')
+                if self._read(db, account_id, successor.book_id) is not None:
+                    raise ValueError('book already open')
+                self._open(db, successor)
+            processed = self._clock.wall()
+            db.execute('INSERT INTO archives VALUES (?,?,?,?,?,?,?,?)', (
+                account_id, book_id, command_id, len(journal.history) + 1,
+                None if successor is None else successor.book_id, bound,
+                processed.instant.unix_us, processed.remainder_ns))
+            return self._archived(db, account_id, book_id)
+
+    def archive_status(self, account_id, book_id):
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._archived(db, account_id, book_id)
+
+    def archives(self, account_id):
+        """Every currently archived book in one account, in archival order."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            rows = db.execute(self._ARCHIVE + 'WHERE account=? AND NOT EXISTS (SELECT 1 FROM restores r '
+                              'WHERE r.account=a.account AND r.archive=a.command) ORDER BY rowid',
+                              (account_id,)).fetchall()
+            return tuple(Archive(*row[:5], Instant(row[5]), row[6]) for row in rows)
+
+    @staticmethod
+    def _lifecycle_command(command_id, initiator):
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        if type(command_id) is not str or not command_id.strip() or command_id != command_id.strip():
+            raise ValueError('invalid lifecycle command')
+        return json.dumps([initiator.value])
+
+    def _fresh_command(self, db, account, command_id):
+        funding.reject_existing(db, account, command_id)
+        if db.execute('SELECT 1 FROM openings WHERE account=? AND command=?', (account, command_id)).fetchone():
+            raise ValueError('command ID conflict')
+
+    def restore(self, account_id, book_id, *, command_id, initiator):
+        """Return the current archive of a book to active as the same standalone book (D3).
+
+        Balances, lots, holds and history are untouched; writes are accepted again. There is no
+        target book: a restore can never merge into another book.
+        """
+        bound = self._lifecycle_command(command_id, initiator)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT book,binding FROM restores WHERE account=? AND command=?',
+                                  (account_id, command_id)).fetchone()
+            if previous is not None:
+                if previous != (book_id, bound):
+                    raise ValueError('command ID conflict')
+                return self._restoration(db, account_id, command_id)
+            self._not_deleted(db, account_id, book_id)
+            self._journal(db, (account_id, book_id))
+            self._fresh_command(db, account_id, command_id)
+            current = self._archived(db, account_id, book_id)
+            if current is None:
+                raise ValueError('book_active')
+            now = self._clock.wall()
+            db.execute('INSERT INTO restores VALUES (?,?,?,?,?,?,?)', (
+                account_id, book_id, command_id, current.command_id, bound,
+                now.instant.unix_us, now.remainder_ns))
+            return self._restoration(db, account_id, command_id)
+
+    @staticmethod
+    def _restoration(db, account, command):
+        row = db.execute('SELECT account,book,command,archive,restored_us,restored_ns FROM restores '
+                         'WHERE account=? AND command=?', (account, command)).fetchone()
+        return Restoration(*row[:4], Instant(row[4]), row[5])
+
+    def _warning(self, db, account, book):
+        self._not_deleted(db, account, book)
+        opening = self._read(db, account, book)
+        if opening is None:
+            raise ValueError('unknown book')
+        current = self._archived(db, account, book)
+        if current is None:
+            raise ValueError('book_active')
+        trades = db.execute('SELECT count(*) FROM trades WHERE account=? AND book=?', (account, book)).fetchone()[0]
+        # EX-01 adds 'pending_orders' here; every warning is part of the confirmation token.
+        warnings = ('permanent_deletion',) + (('has_trades',) if trades else ())
+        token = hashlib.sha256(json.dumps([account, book, opening.event.stream_id, current.command_id,
+                                           current.last_sequence, trades, warnings]).encode()).hexdigest()
+        return DeletionWarning(account, book, current.command_id, current.last_sequence, trades, warnings, token)
+
+    def deletion_warning(self, account_id, book_id):
+        """Describe a permanent deletion of an archived book; active books are refused."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._warning(db, account_id, book_id)
+
+    def delete_archive(self, account_id, book_id, *, command_id, initiator, confirmation):
+        """Permanently delete one archived book after explicit confirmation (D3).
+
+        `confirmation` must equal the current DeletionWarning token. All of the book's rows go in one
+        transaction; other books are untouched. Only a deletion record stays, which keeps the book ID
+        retired and keeps the global cost policy locked if the book had trades. No export is made.
+        """
+        bound = self._lifecycle_command(command_id, initiator)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT book,binding FROM deletions WHERE account=? AND command=?',
+                                  (account_id, command_id)).fetchone()
+            if previous is not None:
+                if previous != (book_id, bound):
+                    raise ValueError('command ID conflict')
+                return self._deletion(db, account_id, book_id)
+            warning = self._warning(db, account_id, book_id)
+            self._fresh_command(db, account_id, command_id)
+            if type(confirmation) is not str or confirmation != warning.token:
+                raise ValueError('confirmation_required')
+            stream = self._read(db, account_id, book_id).event.stream_id
+            now = self._clock.wall()
+            db.execute('INSERT INTO deletions VALUES (?,?,?,?,?,?,?,?,?,?)', (
+                account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
+                warning.trades, bound, now.instant.unix_us, now.remainder_ns))
+            db.execute('DELETE FROM postings WHERE stream=?', (stream,))
+            for table in ('trades', 'parent_events', 'holds', 'funding', 'restores', 'archives', 'openings'):
+                db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
+            return self._deletion(db, account_id, book_id)

@@ -299,6 +299,11 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual((after[(None, 'BTC')].realized, after[(None, 'BTC')].unrealized), (15000, 15000))
 
     def drop_v6(self, db):
+        db.execute('DROP TABLE IF EXISTS archives')
+        db.execute('DROP TABLE IF EXISTS restores')
+        db.execute('DROP TABLE IF EXISTS deletions')
+        for table in ('funding', 'holds', 'parent_events', 'trades'):
+            db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
         db.execute('DROP TABLE cost_policies')
         db.execute('DROP TABLE trades')
         for table in ('funding', 'holds', 'parent_events'):
@@ -312,7 +317,7 @@ class PerformanceTests(unittest.TestCase):
             db.execute('PRAGMA user_version=5')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (6,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
         self.assertEqual(migrated.allocation('parent', 'main', 'USD').bot_free_units('bot'), 100)
         self.policy(CostMethod.FIFO, store=migrated)
         self.assertEqual(self.trade('b1', 'buy', BTC, 10000, store=migrated).event.sequence, 3)

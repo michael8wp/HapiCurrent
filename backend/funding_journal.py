@@ -182,6 +182,103 @@ def upgrade_trades(db):
     db.execute('PRAGMA user_version=6')
 
 
+def _current_archive(account, book):
+    return (f"EXISTS (SELECT 1 FROM archives a WHERE a.account={account} AND a.book={book} AND NOT EXISTS "
+            f"(SELECT 1 FROM restores r WHERE r.account=a.account AND r.archive=a.command))")
+
+
+def upgrade_archives(db):
+    """v6 -> v7 under BEGIN IMMEDIATE: archive, restore and confirmed permanent deletion of runs.
+
+    Archived books reject every event insert. A restore reopens the same book; it never merges.
+    Rows may be deleted only for a book with a recorded deletion, which requires a current archive.
+    """
+    expected = {f'prevent_{op}_{t}' for op in ('UPDATE', 'DELETE')
+                for t in _EVENTS + ('cost_policies', 'openings', 'postings')}
+    expected |= {f'next_seq_{t}' for t in _EVENTS} | {'policy_order', 'policy_locked', 'trade_requires_policy'}
+    if (not expected.issubset(_triggers(db)) or _columns(db, 'trades') != _TRADES.split()
+            or _columns(db, 'cost_policies') != 'command revision method binding recorded_us recorded_ns'.split()):
+        raise ValueError('unexpected trade journal layout')
+    db.execute("""CREATE TABLE archives (
+        account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL,
+        seq INTEGER NOT NULL CHECK(seq >= 1), successor TEXT CHECK(successor IS NULL OR successor != book),
+        binding TEXT NOT NULL, archived_us INTEGER NOT NULL,
+        archived_ns INTEGER NOT NULL CHECK(archived_ns BETWEEN 0 AND 999),
+        UNIQUE(account,command), FOREIGN KEY(account,book) REFERENCES openings(account,book))""")
+    db.execute("""CREATE TABLE restores (
+        account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL, archive TEXT NOT NULL,
+        binding TEXT NOT NULL, restored_us INTEGER NOT NULL,
+        restored_ns INTEGER NOT NULL CHECK(restored_ns BETWEEN 0 AND 999),
+        UNIQUE(account,command), UNIQUE(account,archive),
+        FOREIGN KEY(account,book) REFERENCES openings(account,book))""")
+    db.execute("""CREATE TABLE deletions (
+        account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL, stream TEXT NOT NULL UNIQUE,
+        archive TEXT NOT NULL, seq INTEGER NOT NULL, trades INTEGER NOT NULL CHECK(trades >= 0),
+        binding TEXT NOT NULL, deleted_us INTEGER NOT NULL,
+        deleted_ns INTEGER NOT NULL CHECK(deleted_ns BETWEEN 0 AND 999),
+        PRIMARY KEY(account,book), UNIQUE(account,command))""")
+    deleted = 'EXISTS (SELECT 1 FROM deletions d WHERE d.account=OLD.account AND d.book=OLD.book)'
+    for table in _EVENTS + ('openings', 'archives', 'restores', 'postings'):
+        condition = ('EXISTS (SELECT 1 FROM deletions d WHERE d.stream=OLD.stream)'
+                     if table == 'postings' else deleted)
+        db.execute(f'DROP TRIGGER IF EXISTS prevent_DELETE_{table}')
+        db.execute(f"CREATE TRIGGER prevent_DELETE_{table} BEFORE DELETE ON {table} WHEN NOT {condition} "
+                   "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+    for op, table in (('UPDATE', 'archives'), ('UPDATE', 'restores'), ('UPDATE', 'deletions'),
+                      ('DELETE', 'deletions')):
+        db.execute(f'DROP TRIGGER IF EXISTS prevent_{op}_{table}')
+        db.execute(f"CREATE TRIGGER prevent_{op}_{table} BEFORE {op} ON {table} "
+                   "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+    current = _current_archive('NEW.account', 'NEW.book')
+    for table in _EVENTS:
+        db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
+        db.execute(f"""CREATE TRIGGER archived_{table} BEFORE INSERT ON {table} WHEN {current}
+            BEGIN SELECT RAISE(ABORT,'archived book'); END""")
+    db.execute('DROP TRIGGER IF EXISTS deleted_openings')
+    db.execute("""CREATE TRIGGER deleted_openings BEFORE INSERT ON openings
+        WHEN EXISTS (SELECT 1 FROM deletions WHERE account=NEW.account AND book=NEW.book)
+        BEGIN SELECT RAISE(ABORT,'deleted book'); END""")
+    count = ' + '.join(f'(SELECT count(*) FROM {t} WHERE account=NEW.account AND book=NEW.book)' for t in _EVENTS)
+
+    def commands(*tables):
+        return ' OR '.join(f'EXISTS (SELECT 1 FROM {t} WHERE account=NEW.account AND command=NEW.command)'
+                           for t in _EVENTS + ('openings',) + tables)
+    db.execute(f"""CREATE TRIGGER archive_order BEFORE INSERT ON archives
+        WHEN NEW.seq != 1 + {count} OR {current} OR {commands('restores', 'deletions')}
+          OR (NEW.successor IS NOT NULL AND NOT EXISTS
+              (SELECT 1 FROM openings WHERE account=NEW.account AND book=NEW.successor))
+        BEGIN SELECT RAISE(ABORT,'invalid archive'); END""")
+    open_holds = ' OR '.join(
+        f"""EXISTS (SELECT 1 FROM {t} h WHERE h.account=NEW.account AND h.book=NEW.book AND h.kind='hold'
+               AND NOT EXISTS (SELECT 1 FROM {t} r WHERE r.account=h.account AND r.book=h.book
+                               AND r.kind='release' AND r.hold=h.command))""" for t in ('holds', 'parent_events'))
+    db.execute(f"""CREATE TRIGGER archive_without_holds BEFORE INSERT ON archives WHEN {open_holds}
+        BEGIN SELECT RAISE(ABORT,'open holds'); END""")
+    exact = ("EXISTS (SELECT 1 FROM archives a WHERE a.account=NEW.account AND a.book=NEW.book "
+             "AND a.command=NEW.archive AND NOT EXISTS (SELECT 1 FROM restores r "
+             "WHERE r.account=a.account AND r.archive=a.command))")
+    db.execute(f"""CREATE TRIGGER restore_order BEFORE INSERT ON restores
+        WHEN NOT {exact} OR {commands('archives', 'deletions')}
+        BEGIN SELECT RAISE(ABORT,'invalid restore'); END""")
+    db.execute(f"""CREATE TRIGGER deletion_order BEFORE INSERT ON deletions
+        WHEN NOT {exact} OR {commands('archives', 'restores')}
+          OR NEW.stream IS NOT (SELECT stream FROM openings WHERE account=NEW.account AND book=NEW.book)
+          OR NEW.seq IS NOT (SELECT seq FROM archives WHERE account=NEW.account AND command=NEW.archive)
+          OR NEW.trades != (SELECT count(*) FROM trades WHERE account=NEW.account AND book=NEW.book)
+        BEGIN SELECT RAISE(ABORT,'invalid deletion'); END""")
+    db.execute('DROP TRIGGER policy_locked')
+    db.execute("""CREATE TRIGGER policy_locked BEFORE INSERT ON cost_policies
+        WHEN EXISTS (SELECT 1 FROM trades) OR EXISTS (SELECT 1 FROM deletions WHERE trades > 0)
+        BEGIN SELECT RAISE(ABORT,'cost policy locked'); END""")
+    db.execute('PRAGMA user_version=7')
+
+
+def policy_locked(db):
+    """The first trade anywhere locks D2 forever, including trades in later deleted archives."""
+    return db.execute('SELECT EXISTS (SELECT 1 FROM trades) OR '
+                      'EXISTS (SELECT 1 FROM deletions WHERE trades > 0)').fetchone()[0] == 1
+
+
 def legs(kind, bot):
     """Parent ledgers: available (free) and reserved (held). Bot ledgers: bot:<id> and held:<id>."""
     if kind == 'parent_hold':
@@ -444,7 +541,7 @@ def append_policy(db, command, method, binding, recorded):
 
 
 def reject_existing(db, account, command):
-    for table in _EVENTS:
+    for table in _EVENTS + ('archives', 'restores', 'deletions'):
         if db.execute(f'SELECT 1 FROM {table} WHERE account=? AND command=?', (account, command)).fetchone():
             raise ValueError('command ID conflict')
 
