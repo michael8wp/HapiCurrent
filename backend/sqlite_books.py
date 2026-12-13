@@ -1,9 +1,12 @@
-"""SQLite opening journal. Each account/book pair starts its own stream."""
+"""SQLite paper journal. Each account/book pair starts its own stream."""
 
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from backend import funding_journal as funding
+from backend.holds import check_hold, check_parent_hold, check_risk
+from backend.manual_funding import FundingState, Initiator, check_funding, check_return
 from backend.clocks import Clock
 from backend.journal_order import JournalEvent
 from backend.paper_books import BookRegistry, OpeningSnapshot
@@ -21,34 +24,48 @@ class SQLiteBooks:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 2:
+            if version == 5:
                 return
+            if version == 0:
+                if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    raise ValueError("not an empty or supported paper journal")
+                self._create_v1(db)
+                version = 1
             if version == 1:
                 self._upgrade_v1(db)
-                return
-            if version or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                version = 2
+            if version == 2:
+                funding.upgrade(db)
+                version = 3
+            if version == 3:
+                funding.upgrade_holds(db)
+                version = 4
+            if version != 4:
                 raise ValueError("not an empty or supported paper journal")
-            db.execute("""CREATE TABLE openings (
-                account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL,
-                stream TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL CHECK(seq=1),
-                received_us INTEGER NOT NULL, processed_us INTEGER NOT NULL,
-                payload TEXT NOT NULL, row_count INTEGER NOT NULL CHECK(row_count>=0),
-                PRIMARY KEY(account,book), UNIQUE(account,command))""")
-            db.execute("""CREATE TABLE postings (
-                stream TEXT NOT NULL REFERENCES openings(stream), idx INTEGER NOT NULL,
-                ledger TEXT NOT NULL, asset TEXT NOT NULL, scale INTEGER NOT NULL,
-                units TEXT NOT NULL, PRIMARY KEY(stream,idx))""")
-            for table in ("openings", "postings"):
-                for action in ("UPDATE", "DELETE"):
-                    # Only fixed internal identifiers, never request data.
-                    ddl = (f"CREATE TRIGGER prevent_{action}_{table} BEFORE {action} ON {table} "
-                           "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
-                    db.execute(ddl)
-            db.execute("""CREATE TRIGGER posting_bounds BEFORE INSERT ON postings
-                          WHEN NEW.idx < 0 OR NEW.idx >= COALESCE((SELECT row_count
-                          FROM openings WHERE stream=NEW.stream),0)
-                          BEGIN SELECT RAISE(ABORT,'invalid posting index'); END""")
-            self._upgrade_v1(db)
+            funding.upgrade_parent(db)
+
+    @staticmethod
+    def _create_v1(db):
+        db.execute("""CREATE TABLE openings (
+            account TEXT NOT NULL, book TEXT NOT NULL, command TEXT NOT NULL,
+            stream TEXT NOT NULL UNIQUE, seq INTEGER NOT NULL CHECK(seq=1),
+            received_us INTEGER NOT NULL, processed_us INTEGER NOT NULL,
+            payload TEXT NOT NULL, row_count INTEGER NOT NULL CHECK(row_count>=0),
+            PRIMARY KEY(account,book), UNIQUE(account,command))""")
+        db.execute("""CREATE TABLE postings (
+            stream TEXT NOT NULL REFERENCES openings(stream), idx INTEGER NOT NULL,
+            ledger TEXT NOT NULL, asset TEXT NOT NULL, scale INTEGER NOT NULL,
+            units TEXT NOT NULL, PRIMARY KEY(stream,idx))""")
+        for table in ("openings", "postings"):
+            for action in ("UPDATE", "DELETE"):
+                # Only fixed internal identifiers, never request data.
+                ddl = (f"CREATE TRIGGER prevent_{action}_{table} BEFORE {action} ON {table} "
+                       "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+                db.execute(ddl)
+        db.execute("""CREATE TRIGGER posting_bounds BEFORE INSERT ON postings
+                      WHEN NEW.idx < 0 OR NEW.idx >= COALESCE((SELECT row_count
+                      FROM openings WHERE stream=NEW.stream),0)
+                      BEGIN SELECT RAISE(ABORT,'invalid posting index'); END""")
 
     @staticmethod
     def _upgrade_v1(db):
@@ -65,7 +82,6 @@ class SQLiteBooks:
             db.execute(f"ALTER TABLE openings ADD COLUMN {column} INTEGER "
                        f"CHECK({column} IS NULL OR (typeof({column})='integer' "
                        f"AND {column} BETWEEN 0 AND 999))")
-        db.execute("PRAGMA user_version=2")
 
     def _connect(self):
         db = sqlite3.connect(self.path)
@@ -103,6 +119,7 @@ class SQLiteBooks:
     def open(self, request: OpenPaperBook) -> OpeningSnapshot:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            funding.reject_existing(db, request.account_id, request.command_id)
             previous = db.execute("SELECT payload FROM openings WHERE account=? AND command=?",
                                   (request.account_id, request.command_id)).fetchone()
             if previous is not None:
@@ -128,3 +145,177 @@ class SQLiteBooks:
                 (event.stream_id, idx, p.ledger_account, p.asset, p.decimal_places, str(p.units))
                 for idx, p in enumerate(rows)))
             return candidate
+
+    def allocation(self, account_id, book_id, asset):
+        """Parent free, bot free and bot held units for one asset; totals count each unit once."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return funding.holding(self._journal(db, (account_id, book_id)), asset)
+
+    def lots(self, account_id, book_id, asset):
+        """Lots per ledger for one asset. Basis None is unknown; no cost policy is applied."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return funding.lots(self._journal(db, (account_id, book_id)), asset)
+
+    def _journal(self, db, selected_book):
+        opening = self._read(db, *selected_book)
+        if opening is None:
+            raise ValueError('unknown book')
+        return funding.replay(db, opening)
+
+    def _new_command(self, db, journal, account, command_id):
+        funding.reject_existing(db, account, command_id)
+        if db.execute('SELECT 1 FROM openings WHERE account=? AND command=?', (account, command_id)).fetchone():
+            raise ValueError('command ID conflict')
+
+    def _holding(self, journal, asset):
+        holding = funding.holding(journal, asset)
+        scale = self._scales.get(asset)
+        if type(scale) is not int or scale != holding.decimal_places:
+            raise ValueError('asset scale changed')
+        return holding
+
+    @staticmethod
+    def _bound(request, command_id, selected_book, scope):
+        if (selected_book != (request.account_id, request.book_id) or scope.account != request.account_id
+                or type(command_id) is not str):
+            raise ValueError('invalid funding scope or amount')
+
+    def fund(self, request, *, command_id, selected_book, scope, profile, initiator):
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        self._bound(request, command_id, selected_book, scope)
+        if scope.bot != request.bot_id or type(request.units) is not int or type(request.decimal_places) is not int:
+            raise ValueError('invalid funding scope or amount')
+        received = self._clock.wall()
+        with closing(self._connect()) as db, profile.stable_policy(), db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            fields = (funding.binding(scope), request.bot_id, request.asset, request.decimal_places, request.units)
+            if command_id in journal.history:
+                return funding.retry(journal.history[command_id], 'fund', command_id, *fields)
+            self._new_command(db, journal, request.account_id, command_id)
+            holding = self._holding(journal, request.asset)
+            state = FundingState(*selected_book, scope, holding)
+            processed = self._clock.wall()
+            result = check_funding(request, state, profile, processed.instant, initiator=initiator)
+            if not result.available:
+                raise ValueError(result.reason)
+            return funding.append(db, journal, 'fund', command_id, command_id, *fields, received, processed)
+
+    def hold(self, request, *, command_id, selected_book, scope, profile, action, risk=None):
+        """Reserve a bot's own free units, rechecking grant, balance and risk inside the writer."""
+        self._bound(request, command_id, selected_book, scope)
+        received = self._clock.wall()
+        with closing(self._connect()) as db, profile.stable_policy(), db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            fields = (funding.binding(scope), request.bot_id, request.asset, request.decimal_places, request.units)
+            if command_id in journal.history:
+                return funding.retry(journal.history[command_id], 'hold', command_id, *fields)
+            self._new_command(db, journal, request.account_id, command_id)
+            holding = self._holding(journal, request.asset)
+            processed = self._clock.wall()
+            result = check_hold(request, FundingState(*selected_book, scope, holding), profile,
+                                action, processed.instant)
+            if not result.available:
+                raise ValueError(result.reason)
+            check_risk(risk, request, holding, processed.instant)
+            return funding.append(db, journal, 'hold', command_id, command_id, *fields, received, processed)
+
+    def release(self, request, *, command_id, selected_book, scope):
+        """Release one whole open hold to the same bot. Revocation never traps held units."""
+        self._bound(request, command_id, selected_book, scope)
+        if scope.bot != request.bot_id:
+            raise ValueError('scope_mismatch')
+        received = self._clock.wall()
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            original = journal.holds.get(request.hold_id)
+            if command_id in journal.history:
+                if original is None:
+                    raise ValueError('command ID conflict')
+                return funding.retry(journal.history[command_id], 'release', request.hold_id,
+                                     funding.binding(scope), *original)
+            self._new_command(db, journal, request.account_id, command_id)
+            if original is None:
+                raise ValueError('unknown_hold')
+            if original[0] != request.bot_id:
+                raise ValueError('scope_mismatch')
+            if request.hold_id in journal.released:
+                raise ValueError('hold_released')
+            processed = self._clock.wall()
+            return funding.append(db, journal, 'release', command_id, request.hold_id, funding.binding(scope),
+                                  *original, received, processed)
+
+    def return_to_parent(self, request, *, command_id, selected_book, scope, initiator):
+        """Manual return of a bot's free units to parent free. Lots keep identity; no P&L."""
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        self._bound(request, command_id, selected_book, scope)
+        received = self._clock.wall()
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            fields = (funding.binding(scope), request.bot_id, request.asset, request.decimal_places, request.units)
+            if command_id in journal.history:
+                return funding.retry(journal.history[command_id], 'return', command_id, *fields)
+            self._new_command(db, journal, request.account_id, command_id)
+            holding = self._holding(journal, request.asset)
+            reason = check_return(request, FundingState(*selected_book, scope, holding), initiator=initiator)
+            if reason is not None:
+                raise ValueError(reason)
+            processed = self._clock.wall()
+            return funding.append(db, journal, 'return', command_id, command_id, *fields, received, processed)
+
+    @staticmethod
+    def _parent(request, command_id, selected_book, initiator):
+        if initiator is not Initiator.MANUAL_USER:
+            raise ValueError('manual_user_required')
+        if selected_book != (request.account_id, request.book_id) or type(command_id) is not str:
+            raise ValueError('invalid funding scope or amount')
+
+    def parent_hold(self, request, *, command_id, selected_book, initiator, risk=None):
+        """Manual hold on parent free units only; bot capability checks do not apply."""
+        self._parent(request, command_id, selected_book, initiator)
+        received = self._clock.wall()
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            fields = (funding.binding(initiator), None, request.asset, request.decimal_places, request.units)
+            if command_id in journal.history:
+                return funding.retry(journal.history[command_id], 'parent_hold', command_id, *fields)
+            self._new_command(db, journal, request.account_id, command_id)
+            holding = self._holding(journal, request.asset)
+            reason = check_parent_hold(request, holding)
+            if reason is not None:
+                raise ValueError(reason)
+            processed = self._clock.wall()
+            check_risk(risk, request, holding, processed.instant)
+            return funding.append(db, journal, 'parent_hold', command_id, command_id, *fields, received, processed)
+
+    def parent_release(self, request, *, command_id, selected_book, initiator):
+        """Release one whole open parent hold back to parent free."""
+        self._parent(request, command_id, selected_book, initiator)
+        received = self._clock.wall()
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            journal = self._journal(db, selected_book)
+            original = journal.holds.get(request.hold_id)
+            bound = funding.binding(initiator)
+            if command_id in journal.history:
+                if original is None:
+                    raise ValueError('command ID conflict')
+                return funding.retry(journal.history[command_id], 'parent_release', request.hold_id, bound, *original)
+            self._new_command(db, journal, request.account_id, command_id)
+            if original is None:
+                raise ValueError('unknown_hold')
+            if original[0] is not None:
+                raise ValueError('scope_mismatch')
+            if request.hold_id in journal.released:
+                raise ValueError('hold_released')
+            processed = self._clock.wall()
+            return funding.append(db, journal, 'parent_release', command_id, request.hold_id, bound, *original,
+                                  received, processed)

@@ -44,7 +44,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertEqual(fresh.snapshot("b", "one"), empty)
         self.assertEqual([p.units for p in original.balances], [12345678901234567890101, 1])
         with closing(sqlite3.connect(self.books.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(db.execute("SELECT count(*) FROM postings").fetchone(), (4,))
 
     def test_retries_and_conflicts_across_connections(self):
@@ -141,6 +141,9 @@ class SQLiteTests(unittest.TestCase):
             for name in ("received_remainder_ns", "processed_remainder_ns"):
                 if name in {r[1] for r in db.execute("PRAGMA table_info(openings)")}:
                     db.execute("ALTER TABLE openings DROP COLUMN " + name)
+            db.execute("DROP TABLE parent_events")
+            db.execute("DROP TABLE holds")
+            db.execute("DROP TABLE funding")
             db.execute("PRAGMA user_version=1")
         migrated = self.connect().open(request())
         self.assertEqual(migrated.balances, before.balances)
@@ -151,7 +154,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertEqual(self.connect().snapshot("a", "one"), migrated)
         self.assertEqual(self.connect().open(request(account="b")).event.processed_remainder_ns, 0)
         with closing(sqlite3.connect(self.books.path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("DELETE FROM openings")
@@ -160,6 +163,9 @@ class SQLiteTests(unittest.TestCase):
         with closing(sqlite3.connect(self.books.path)) as db, db:
             db.execute("ALTER TABLE openings DROP COLUMN received_remainder_ns")
             db.execute("ALTER TABLE openings DROP COLUMN processed_remainder_ns")
+            db.execute("DROP TABLE parent_events")
+            db.execute("DROP TABLE holds")
+            db.execute("DROP TABLE funding")
             db.execute("PRAGMA user_version=1")
         from unittest.mock import patch
         real_connect = self.books._connect
