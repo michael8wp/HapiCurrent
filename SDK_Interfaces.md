@@ -13,6 +13,12 @@ This document describes the tested contracts in `contracts.py` and their relatio
 - **Order:** assign a durable sequence within each journal stream at commit. Preserve posting order within a transaction and provider cursors separately. Equal or decreasing timestamps never determine replay order. Sequence is not a command idempotency key. `backend/journal_order.py` validates contiguous single-stream slices with positive i64 sequences and zero-based posting indices. A command can produce multiple events. Provider cursors are opaque, not sort keys. Exchange time may be absent; receipt and processing times are required. The caller verifies checkpoint boundaries. Durable allocation is not implemented.
 - **Compatibility:** `/api/v1` candle `time` remains numeric Unix seconds. Existing ticker, snapshot, strategy and risk date-time fields retain their v1 representations. Convert at adapters, not by reinterpreting stored numbers. Breaking wire changes require a new API version.
 
+## Paper book opening (internal only)
+
+`backend/paper_books.py` is a single-writer, in-memory reference. It accepts a data root without writing files. A missing book returns `None`; explicit empty funding creates a book without a monetary transaction. Funded openings pair available units with opposite opening equity per asset. These are independent opening fixtures, not a way to fund bot allocations.
+
+Book IDs and command IDs are scoped to the parent account. Retrying the same validated opening (including row order) returns the original snapshot; conflicting reuse or reopening fails. This guarantee lasts only for the registry lifetime. Use a trusted asset precision map. The reference caps expanded unit counts at 128 digits to bound exponent expansion, not as a venue policy. Opening snapshots encode signed units, sequence and UTC microseconds as decimal strings with integer asset scales. The v1 portfolio endpoint is unchanged.
+
 ## Scope and safety
 
 - The active app exposes **public, read-only Coinbase market data**: product catalog, candle REST responses, and a latest-trade ticker WebSocket.

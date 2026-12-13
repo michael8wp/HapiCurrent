@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PositiveFinite = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 NonNegativeFinite = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -175,6 +175,44 @@ class RiskEvaluationResult(ContractModel):
     approved_quantity: PositiveDecimal | None = None
     reasons: list[str]
     reason_codes: list[str] = Field(default_factory=list)
+
+
+PaperId = Annotated[str, Field(min_length=1, pattern=r"^\S+$")]
+
+
+class PaperOpeningBalance(ContractModel, frozen=True):
+    asset: Annotated[str, Field(pattern=r"^[A-Z0-9]+$")]
+    amount: PositiveDecimal
+    decimal_places: Annotated[int, Field(strict=True, ge=0)]
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def exact_input(cls, value):
+        if not isinstance(value, (str, Decimal)):
+            raise ValueError("provide opening amounts as decimal strings or Decimal")
+        return value
+
+    @model_validator(mode="after")
+    def validate_precision(self):
+        exponent = self.amount.as_tuple().exponent
+        if not isinstance(exponent, int) or exponent < -self.decimal_places:
+            raise ValueError("opening amount exceeds declared asset precision")
+        return self
+
+
+class OpenPaperBook(ContractModel, frozen=True):
+    """An explicit empty collection opens an unfunded book; omission is invalid."""
+
+    account_id: PaperId
+    book_id: PaperId
+    command_id: PaperId
+    opening_balances: tuple[PaperOpeningBalance, ...]
+
+    @model_validator(mode="after")
+    def unique_assets(self):
+        if len({row.asset for row in self.opening_balances}) != len(self.opening_balances):
+            raise ValueError("duplicate opening asset")
+        return self
 
 
 class PaperBalance(ContractModel):
