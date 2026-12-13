@@ -198,6 +198,8 @@ class HoldJournalTests(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS deletions')
             db.execute('DROP TABLE IF EXISTS order_events')
             db.execute('DROP TABLE IF EXISTS orders')
+            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+                db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in ('funding', 'holds', 'parent_events', 'trades'):
                 db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
             db.execute('DROP TABLE cost_policies')
@@ -208,7 +210,7 @@ class HoldJournalTests(unittest.TestCase):
             db.execute('PRAGMA user_version=3')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (9,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (10,))
         self.assertEqual(self.state(migrated).bots, (BotShare('bot', 60, 0), BotShare('other', 30, 0)))
         self.assertEqual(self.hold(store=migrated).event.sequence, 4)
 

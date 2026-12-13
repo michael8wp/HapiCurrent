@@ -200,12 +200,14 @@ class ResetArchiveTests(unittest.TestCase):
             db.execute('DROP TABLE deletions')
             db.execute('DROP TABLE order_events')
             db.execute('DROP TABLE orders')
+            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+                db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in EVENTS:
                 db.execute(f'DROP TRIGGER archived_{table}')
             db.execute('PRAGMA user_version=6')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (9,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (10,))
         self.assertEqual(migrated.allocation('parent', 'main', 'USD').bot_free_units('bot'), 20000)
         self.assertEqual(self.archive(store=migrated).last_sequence, 2)
         with closing(sqlite3.connect(self.store.path)) as db:
@@ -214,6 +216,8 @@ class ResetArchiveTests(unittest.TestCase):
             db.execute('DROP TABLE deletions')
             db.execute('DROP TABLE order_events')
             db.execute('DROP TABLE orders')
+            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+                db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in EVENTS:
                 db.execute(f'DROP TRIGGER archived_{table}')
             db.execute('DROP TRIGGER prevent_DELETE_trades')
@@ -453,6 +457,8 @@ class ResetArchiveTests(unittest.TestCase):
     def downgrade_to_v7(self, db):
         db.execute('DROP TABLE order_events')
         db.execute('DROP TABLE orders')
+        for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            db.execute(f'DROP TABLE IF EXISTS {market}')
         for trigger in ('archive_open_orders', 'order_hold_holds', 'order_hold_parent_events'):
             db.execute(f'DROP TRIGGER {trigger}')
         db.execute('DROP TRIGGER deletion_export')
@@ -481,7 +487,7 @@ class ResetArchiveTests(unittest.TestCase):
             db.commit()
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (9,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (10,))
             self.assertEqual(db.execute('SELECT export_sha256 FROM deletions').fetchone(), (None,))
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO deletions VALUES ('parent','x','c','s','a',1,0,'[]',0,0,NULL)")

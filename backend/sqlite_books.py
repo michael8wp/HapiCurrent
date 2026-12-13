@@ -10,7 +10,9 @@ from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
 from backend import archive_export
+from backend import market_store
 from backend.archives import Archive, Deletion, DeletionWarning, Restoration
+from backend.market_store import MarketEvidenceStore
 from backend.order_engine import OrderEngine
 from backend.performance import CostMethod, CostPolicy, TradeFill, report
 from backend.clocks import Clock
@@ -21,7 +23,7 @@ from backend.time_us import Instant
 from contracts import OpenPaperBook
 
 
-class SQLiteBooks(OrderEngine):
+class SQLiteBooks(OrderEngine, MarketEvidenceStore):
     def __init__(self, data_root: Path, clock: Clock, asset_scales: dict[str, int]):
         self.path = data_root.resolve() / "paper-books.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,7 +32,7 @@ class SQLiteBooks(OrderEngine):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 9:
+            if version == 10:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -58,9 +60,12 @@ class SQLiteBooks(OrderEngine):
             if version == 7:
                 funding.upgrade_exports(db)
                 version = 8
-            if version != 8:
+            if version == 8:
+                funding.upgrade_orders(db)
+                version = 9
+            if version != 9:
                 raise ValueError("not an empty or supported paper journal")
-            funding.upgrade_orders(db)
+            market_store.upgrade(db)
 
     @staticmethod
     def _create_v1(db):
