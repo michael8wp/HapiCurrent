@@ -1,7 +1,8 @@
 """Simulated capability status, never live authorization or execution intent."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
+from collections.abc import Mapping
 
 from backend.time_us import Instant
 
@@ -42,7 +43,6 @@ class Grant:
     expires: Instant
     max_units: int | None = None
 
-
     def __post_init__(self):
         if type(self.allowed) is not bool or not isinstance(self.observed, Instant) or not isinstance(self.expires, Instant):
             raise ValueError("invalid evidence")
@@ -52,14 +52,35 @@ class Grant:
 
 
 @dataclass(frozen=True, slots=True)
+class Unresolved:
+    """Time-bounded explanation, never a positive or negative grant."""
+    reason: Literal["unknown", "not_applicable", "not_exposed"]
+    observed: Instant
+    expires: Instant
+
+    def __post_init__(self):
+        if self.reason not in ("unknown", "not_applicable", "not_exposed"):
+            raise ValueError("invalid unresolved evidence")
+        if not isinstance(self.observed, Instant) or not isinstance(self.expires, Instant):
+            raise ValueError("invalid evidence timestamps")
+        if self.expires <= self.observed:
+            raise ValueError("invalid evidence window")
+
+
+@dataclass(frozen=True, slots=True)
 class Status:
     reason: str
     max_units: int | None = None
+    evidence_state: Literal["unknown", "stale", "denied", "granted", "unsupported",
+                            "not_applicable", "not_exposed"] = "unknown"
+    observed: Instant | None = None
+    expires: Instant | None = None
+    revision: int | None = None
     source: Literal["simulated"] = field(default="simulated", init=False)
 
     @property
     def available(self) -> bool:
-        return self.reason == "permitted"
+        return self.reason == "permitted" and self.evidence_state == "granted"
 
 
 class PaperProfile:
@@ -78,20 +99,26 @@ class PaperProfile:
         if scope != self._scope:
             return Status("scope_mismatch")
         if action not in self.catalog:
-            return Status("venue_unsupported")
+            return Status("venue_unsupported", evidence_state="unsupported", revision=self._revision)
         if action not in self.supported:
-            return Status("adapter_unsupported")
+            return Status("adapter_unsupported", evidence_state="unsupported", revision=self._revision)
         grant = self._grants.get(action)
-        if grant is None or now < grant.observed:
-            return Status("unknown")
+        if grant is None:
+            return Status("unknown", revision=self._revision)
+        status = Status("unknown", observed=grant.observed, expires=grant.expires, revision=self._revision)
+        if now < grant.observed:
+            return status
         if now >= grant.expires:
-            return Status("stale")
+            return replace(status, reason="stale", evidence_state="stale")
+        if isinstance(grant, Unresolved):
+            return replace(status, reason=grant.reason, evidence_state=grant.reason)
         if not grant.allowed:
-            return Status("exchange_restricted")
+            return replace(status, reason="exchange_restricted", evidence_state="denied")
         if action in self._disabled:
-            return Status("locally_disabled")
+            return replace(status, reason="locally_disabled", evidence_state="granted")
         caps = (grant.max_units, self._limits.get(action))
-        return Status("permitted", min((v for v in caps if v is not None), default=None))
+        return replace(status, reason="permitted", evidence_state="granted",
+                       max_units=min((v for v in caps if v is not None), default=None))
 
     def set_limit(self, action: Action, units: int | None) -> None:
         if action not in self.catalog:
@@ -110,7 +137,7 @@ class PaperProfile:
         else:
             self._disabled.discard(action)
 
-    def refresh(self, scope: Scope, revision: int, grants: dict[Action, Grant]) -> None:
+    def refresh(self, scope: Scope, revision: int, grants: Mapping[Action, Grant | Unresolved]) -> None:
         """Replace the complete evidence snapshot; missing grants become unknown."""
         if scope != self._scope or type(revision) is not int or revision <= self._revision:
             raise ValueError("wrong scope or obsolete snapshot")
@@ -119,7 +146,7 @@ class PaperProfile:
 
     def _validated(self, grants):
         snapshot = dict(grants)
-        if any(not isinstance(k, Action) or k not in self.catalog or not isinstance(v, Grant)
+        if any(not isinstance(k, Action) or k not in self.catalog or not isinstance(v, (Grant, Unresolved))
                for k, v in snapshot.items()):
             raise ValueError("invalid grant snapshot")
         return snapshot
