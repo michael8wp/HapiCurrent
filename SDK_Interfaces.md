@@ -2,6 +2,17 @@
 
 This document describes the tested contracts in `contracts.py` and their relation to the running app. It replaces the earlier speculative adapter/write contract. These schemas define data shape only; they do not implement trading, risk policy, persistence, authentication, or authorization.
 
+## Time and ordering
+
+**Required for new domain work.** `backend/time_us.py` and `frontend/js/core/time_us.js` implement the instant codecs. SQLite round trips are tested in memory, not yet wired to a production ledger. This is not a description of every existing v1 field.
+
+- **Instant:** signed 64-bit Unix microseconds since 1970-01-01T00:00:00Z, inclusive range `-9223372036854775808` through `9223372036854775807`. Use checked Python integers, Rust `i64` and SQLite `INTEGER`. Reject booleans, floats and overflow; never round, wrap or saturate. Resolution does not guarantee clock accuracy.
+- **Wire:** new JSON instants use canonical base-10 strings (e.g. `"-1"`, `"0"`); parse to `BigInt` in JavaScript, never through `Number`. Localize only for display. A calendar library with a narrower range must report an explicit conversion failure without changing the stored value.
+- **Meaning:** distinguish `exchange_time_us`, `received_time_us`, `accepted_time_us`, `executed_time_us` and `recorded_time_us`. Missing provider time is not receipt time. Use explicit units and checked integer conversions, never magnitude guessing. Reject unrepresentable sub-microsecond precision unless a documented adapter policy preserves the original evidence.
+- **Clock:** inject wall time into services. Use a separate monotonic source for elapsed durations, deadlines and retries; do not store its readings as UTC or reuse them across restarts. `backend/clocks.py` provides SystemClock, ManualClock and ReplayClock. WallSample keeps the nanosecond remainder alongside the floor microsecond Instant. Deadline uses only monotonic nanoseconds. Replay consumes explicit run-relative elapsed offsets, never raw host ticks or differences between UTC samples.
+- **Order:** assign a durable sequence within each journal stream at commit. Preserve posting order within a transaction and provider cursors separately. Equal or decreasing timestamps never determine replay order. Sequence is not a command idempotency key. `backend/journal_order.py` validates contiguous single-stream slices with positive i64 sequences and zero-based posting indices. A command can produce multiple events. Provider cursors are opaque, not sort keys. Exchange time may be absent; receipt and processing times are required. The caller verifies checkpoint boundaries. Durable allocation is not implemented.
+- **Compatibility:** `/api/v1` candle `time` remains numeric Unix seconds. Existing ticker, snapshot, strategy and risk date-time fields retain their v1 representations. Convert at adapters, not by reinterpreting stored numbers. Breaking wire changes require a new API version.
+
 ## Scope and safety
 
 - The active app exposes **public, read-only Coinbase market data**: product catalog, candle REST responses, and a latest-trade ticker WebSocket.

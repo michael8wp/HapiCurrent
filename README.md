@@ -1,5 +1,7 @@
 # HapiCurrent
 
+> **Time contract for new development — required; Python `Instant` and JavaScript codecs tested across SQLite and JSON; production ledger integration pending.** Persist domain instants as signed 64-bit Unix microseconds (UTC), with `_us` field names and decimal strings in JSON. Inject clocks, measure elapsed time with a monotonic clock, and order events by sequence, not timestamp. Existing v1 candles stay in seconds; existing date-time fields keep their wire formats. See [Time and ordering](SDK_Interfaces.md#time-and-ordering).
+
 HapiCurrent is an early-stage, modular crypto-trading project. Its current browser application is a local FastAPI-served SPA for market exploration. Trading, account data, and bot control are not connected to the page.
 
 ## Archived legacy modules
@@ -13,6 +15,14 @@ Legacy adapter, data-abstraction, portfolio-state, strategy, risk, and SDK-inter
 - The Markets pair selector is populated from Coinbase Exchange's public `/products` catalog, filtered to online USD products; product IDs and display fields are validated and normalized server-side.
 - The market-history endpoint serves public data only; it does not invoke archived strategy, risk, state, or execution prototypes. The typed data-only domain contracts live in `contracts.py`.
 - This boundary lets the UI evolve without putting exchange credentials or authoritative trading state in the browser.
+
+## Versioning and compatibility
+
+During development, Git commits identify the application and its internal modules as a unit. Keep module interfaces explicit and tested. Introduce separate module versions only when components ship independently.
+
+- Keep the existing HTTP (`/api/v1`) and WebSocket (`/ws/v1`) contracts stable. Introduce a new API version for breaking changes.
+- When persistent paper books are introduced, version the SQLite schema from the first release and test migrations against existing data.
+- For reproducible simulated fills, record the fill model, configuration, input evidence and exact implementation revision. A Git commit identifies a clean build; mark modified builds separately.
 
 ## Current app status
 
@@ -42,6 +52,8 @@ Start the local app with:
 The default development port is `8081` (`HAPI_PORT` overrides it). The server binds to `127.0.0.1` only. `run.bat` remains available as a convenience launcher when `.venv` exists.
 
 ## Tests
+
+The cross-language time tests require Node.js on PATH (tested with Node 24.19.0). Shared signed i64 fixtures live in `tests/fixtures/time_us.json`.
 
 Run the standard-library suite from the project root using the isolated interpreter:
 

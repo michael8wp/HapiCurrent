@@ -34,6 +34,8 @@ class PublicMarketSchemaTests(unittest.TestCase):
 
         candle_data = normalize_coinbase_candles([[60, 9, 11, 10, 10.5, 2]], "1m")[0]
         candle = MarketCandle.model_validate(candle_data)
+        self.assertIs(type(candle.time), int)
+        self.assertEqual(candle.time, 60)
         series = CandleSeries(
             exchange="coinbase",
             symbol="BTC-USD",
@@ -65,6 +67,7 @@ class PublicMarketSchemaTests(unittest.TestCase):
         self.assertEqual(serialized["type"], "market.ticker")
         self.assertEqual(serialized["data"]["symbol"], "BTC-USD")
         self.assertEqual(serialized["data"]["price"], 100.25)
+        self.assertEqual(serialized["data"]["time"], "2026-12-07T12:00:00Z")
 
     def test_market_candle_rejects_inconsistent_ohlc_values(self):
         with self.assertRaises(ValueError):
