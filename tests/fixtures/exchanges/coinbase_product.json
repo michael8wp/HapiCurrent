@@ -1,0 +1,7 @@
+{
+  "family": "coinbase_advanced_trade",
+  "kind": "public_observation",
+  "source": "https://api.coinbase.com/api/v3/brokerage/market/products/BTC-USD",
+  "observed_us": "1797127070243258",
+  "payload": {"product_id":"BTC-USD","price":"47829.62","price_percentage_change_24h":"0.90820213193741","volume_24h":"5006.70978059","volume_percentage_change_24h":"-62.10296225300494","base_increment":"0.00000001","quote_increment":"0.01","quote_min_size":"1","quote_max_size":"150000000","base_min_size":"0.00000001","base_max_size":"3400","base_name":"Bitcoin","quote_name":"US Dollar","watched":false,"is_disabled":false,"new":false,"status":"online","cancel_only":false,"limit_only":false,"post_only":false,"trading_disabled":false,"auction_mode":false,"product_type":"SPOT","quote_currency_id":"USD","base_currency_id":"BTC","fcm_trading_session_details":null,"mid_market_price":"","alias":"","alias_to":["BTC-USDC"],"base_display_symbol":"BTC","quote_display_symbol":"USD","view_only":false,"price_increment":"0.01","display_name":"BTC-USD","product_venue":"CBE","approximate_quote_24h_volume":"239469026.26","new_at":"2023-01-01T00:00:00Z","market_cap":"","base_cbrn":"","quote_cbrn":"","product_cbrn":"","icon_color":"","icon_url":"","display_name_overwrite":"","is_alpha_testing":false,"about_description":"","best_bid_price":"","best_ask_price":"","high_24h":"48291.21","low_24h":"47305.25","hidden_from_discovery":false,"high_52w":"","low_52w":""}
+}

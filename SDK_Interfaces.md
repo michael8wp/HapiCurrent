@@ -2,6 +2,29 @@
 
 This document describes the tested contracts in `contracts.py` and their relation to the running app. It replaces the earlier speculative adapter/write contract. These schemas define data shape only; they do not implement trading, risk policy, persistence, authentication, or authorization.
 
+## Time and ordering
+
+**Required for new domain work.** `backend/time_us.py` and `frontend/js/core/time_us.js` implement the instant codecs. The opening journal persists receipt and processing precision. Exchange evidence is a standalone codec, not a live execution store. This is not a description of every existing v1 field.
+
+- **Instant:** signed 64-bit Unix microseconds since 1970-01-01T00:00:00Z, inclusive range `-9223372036854775808` through `9223372036854775807`. Use checked Python integers, Rust `i64` and SQLite `INTEGER`. Reject booleans, floats and overflow; never round, wrap or saturate. Resolution does not guarantee clock accuracy.
+- **Wire:** new JSON instants use canonical base-10 strings (e.g. `"-1"`, `"0"`); parse to `BigInt` in JavaScript, never through `Number`. Localize only for display. A calendar library with a narrower range must report an explicit conversion failure without changing the stored value.
+- **Meaning:** distinguish `exchange_time_us`, `received_time_us`, `accepted_time_us`, `executed_time_us` and `recorded_time_us`. Missing provider time is not receipt time. Use explicit units and checked integer conversions, never magnitude guessing. Reject unrepresentable sub-microsecond precision unless a documented adapter policy preserves the original evidence.
+- **Precision-sensitive records:** `WallSample` uses `{"unix_us":"-1","remainder_ns":999}` for one nanosecond before the epoch. Floor division keeps the remainder in 0–999. Use `parsePreciseTime`/`formatPreciseTime` with JS BigInt; Rust uses i64 + u16 with i128 intermediates (`tests/fixtures/precise_time.rs`). Never pack epoch nanoseconds into signed i64. The opening projection adds `as_of_remainder_ns`; v1 HTTP deliberately displays only the floor microsecond. Schema v2 adds nullable `received_remainder_ns` and `processed_remainder_ns` to openings; NULL means unknown, not zero. Back up before upgrade; restore the backup for older code.
+- **Source evidence:** `backend/source_time.py` accepts bounded plain signed decimal Unix seconds or UTC ISO timestamps ending in Z. Preserve the original token before float conversion (`parse_float=str` for timestamp tokens). Store `raw` and `encoding` together; trailing zeros describe supplied digits, not measured accuracy. Keep missing sources absent. Nonzero sub-ns digits survive as evidence only; exact conversion fails rather than truncating. Never infer time from a cursor. Existing public feed routes are unchanged.
+- **Clock:** inject wall time into services. Use a separate monotonic source for elapsed durations, deadlines and retries; do not store its readings as UTC or reuse them across restarts. `backend/clocks.py` provides SystemClock, ManualClock and ReplayClock. WallSample keeps the nanosecond remainder alongside the floor microsecond Instant. Deadline uses only monotonic nanoseconds. Replay consumes explicit run-relative elapsed offsets, never raw host ticks or differences between UTC samples.
+- **Order:** assign a durable sequence within each journal stream at commit. Preserve posting order within a transaction and provider cursors separately. Equal or decreasing timestamps never determine replay order. Sequence is not a command idempotency key. `backend/journal_order.py` validates contiguous single-stream slices with positive i64 sequences and zero-based posting indices. A command can produce multiple events. Provider cursors are opaque, not sort keys. Exchange time may be absent; receipt and processing times are required. The caller verifies checkpoint boundaries. Durable allocation is not implemented.
+- **Compatibility:** `/api/v1` candle `time` remains numeric Unix seconds. Existing ticker, snapshot, strategy and risk date-time fields retain their v1 representations. Convert at adapters, not by reinterpreting stored numbers. Breaking wire changes require a new API version.
+
+## Paper book opening (internal only)
+
+`backend/paper_books.py` is the in-memory reference. `backend/sqlite_books.py` persists openings in schema v2. Each book starts its own stream at sequence 1; integer units are canonical decimal text and timestamps are signed SQLite integers. One immediate transaction records the command and ordered balancing postings. Reads rebuild the projection from postings. Unknown schema versions are rejected. Empty funding creates no monetary postings. The optional selected-book v1 view returns 409 if numeric or calendar conversion would lose information; it does not invent equity.
+
+Book IDs and command IDs are scoped to the parent account. Retrying the same validated opening (including row order) returns the original snapshot; conflicting reuse or reopening fails. The reference registry scopes retries to its lifetime; SQLite preserves them across restarts. Use a trusted asset precision map. The reference caps expanded unit counts at 128 digits to bound exponent expansion, not as a venue policy. Opening snapshots encode signed units, sequence and UTC microseconds as decimal strings with integer asset scales. The v1 portfolio endpoint is unchanged.
+
+## Paper capability status
+
+`backend/capabilities.py` evaluates simulated, in-memory profiles, not real credentials. Each profile belongs to one venue/account/portfolio/bot/credential reference. Check an exact asset or product and operation at an injected `Instant`. The venue catalog and adapter support are separate from the full grant snapshot. Refresh with an increasing revision; omitted grants become unknown. Evidence applies from observation until (excluding) expiry. Local restrictions survive refresh and can only narrow permissions. `max_units` is the stricter supplied ceiling in action-specific atomic units; absence is not proof of unlimited funds. The caller must enforce limits and risk checks separately. This module never executes actions or schedules discovery.
+
 ## Scope and safety
 
 - The active app exposes **public, read-only Coinbase market data**: product catalog, candle REST responses, and a latest-trade ticker WebSocket.
@@ -63,6 +86,14 @@ The route currently returns only validated online products. Product ID is the Co
 ```
 
 `time` is the provider trade timestamp; `last_size` is base-asset quantity. Bid/ask, side, trade ID, and sequence may be null when the normalizer cannot supply them.
+
+## Offline exchange evidence
+
+`backend.exchange_evidence.normalize(raw)` accepts the labelled JSON envelopes in `tests/fixtures/exchanges/`. This is not an HTTP route, a generic venue parser, or an authorization mechanism. Only reviewed BTC/USD public mappings and one-minute candle intervals are supported. Keep the source envelope for audit: normalization selects fields, not every native attribute.
+
+`Evidence` separates provider family, topic, provenance, observation instant, optional native instrument, economic pair, cursor, depth limit, snapshot time and topic-specific rows. `storage()` is a candidate SQLite binding for offline round-trip tests only. Money and sizes stay decimal text; source times retain raw tokens and checked microseconds plus nanosecond remainders where representable. A public print is not a fill. Keep native sides, fee units and unknown roles separate. Missing values are not zero or denial. No evidence record grants access.
+
+Candle rows are ascending. `gap_starts_us` gives the first missing interval per internal gap, not proof of page-edge coverage. Kraken's running bar is explicitly open; Coinbase closure is unspecified. A one-sided book is partial evidence; never infer executable size from a missing side. Account examples are not balances for the paper ledger.
 
 ## Paper-trading domain contracts (not yet wired)
 
