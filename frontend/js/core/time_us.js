@@ -12,3 +12,18 @@ export function parseTimeUs(value) {
     if (formatTimeUs(us) !== value) throw new RangeError("Noncanonical timestamp");
     return us;
 }
+
+// Full-range totals need BigInt. Unknown legacy precision is not a sampled zero.
+export function parsePreciseTime(pair) {
+    if (!pair || Object.keys(pair).length !== 2 || !Object.hasOwn(pair, "unix_us") ||
+        !Object.hasOwn(pair, "remainder_ns")) throw new TypeError("Expected timestamp pair");
+    const r = pair.remainder_ns;
+    if (!Number.isInteger(r) || r < 0 || r > 999) throw new RangeError("Invalid remainder");
+    return parseTimeUs(pair.unix_us) * 1000n + BigInt(r);
+}
+
+export function formatPreciseTime(ns) {
+    if (typeof ns !== "bigint") throw new TypeError("Expected BigInt nanoseconds");
+    const r = ((ns % 1000n) + 1000n) % 1000n;
+    return {unix_us: formatTimeUs((ns - r) / 1000n), remainder_ns: Number(r)};
+}

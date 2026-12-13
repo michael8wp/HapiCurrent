@@ -4,9 +4,10 @@ import asyncio
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from decimal import Decimal
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Request, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -24,6 +25,7 @@ from backend.market_stream import (
     stream_coinbase_ticker,
 )
 from backend.paper_portfolio import PaperPortfolioState
+from backend.sqlite_books import SQLiteBooks
 from backend.risk import evaluate_risk
 from backend.strategy import STRATEGY_ID, evaluate_xrp_long_breakout
 from contracts import (
@@ -31,18 +33,38 @@ from contracts import (
     StrategyEvaluationRequest,
     StrategyEvaluationResponse,
     MarketCandle,
+    PaperBalance,
+    PaperPortfolioSnapshot,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-app = FastAPI(title="HapiCurrent", version="0.1.0")
-app.state.paper_portfolio = PaperPortfolioState()
-app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
-
-def get_paper_portfolio_state() -> PaperPortfolioState:
-    return app.state.paper_portfolio
+def get_paper_portfolio_state(request: Request) -> PaperPortfolioState:
+    state = request.app.state
+    if state.selected_book is None:
+        return state.paper_portfolio
+    opening = state.books.snapshot(*state.selected_book)
+    view = PaperPortfolioState()
+    if opening is None:
+        return view
+    # v1 exposes numeric balances. Refuse an inexact decimal round trip.
+    balances = []
+    for row in opening.balances:
+        exact = Decimal(f"{row.units}e-{row.decimal_places}")
+        value = float(exact)
+        if Decimal(str(value)) != exact:
+            raise HTTPException(409, "Opening balance cannot be represented by v1")
+        balances.append(PaperBalance(asset=row.asset, available=value, locked=0))
+    try:
+        as_of = opening.event.processed_time_us.to_datetime()
+    except OverflowError as error:
+        raise HTTPException(409, "Opening time outside v1 calendar range") from error
+    view.replace_snapshot(PaperPortfolioSnapshot(
+        mode="paper", as_of=as_of, cash_balances=balances, positions=[],
+    ))
+    return view
 
 
 def get_market_candle_fetcher():
@@ -57,17 +79,14 @@ def get_risk_evaluator():
     return evaluate_risk
 
 
-@app.get("/", include_in_schema=False)
 async def serve_spa():
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
-@app.get("/api/v1/health")
 async def health():
     return {"status": "ok", "application": "HapiCurrent", "mode": "development"}
 
 
-@app.get("/api/v1/market/products")
 async def market_products(quote: str = "USD"):
     quote_currency = quote.upper()
     if not validate_quote_currency(quote_currency):
@@ -83,7 +102,6 @@ async def market_products(quote: str = "USD"):
     }
 
 
-@app.get("/api/v1/market/{symbol}/candles")
 async def market_candles(
     symbol: str,
     timeframe: str = "1h",
@@ -106,7 +124,6 @@ async def market_candles(
     }
 
 
-@app.get("/api/v1/portfolio/paper")
 async def paper_portfolio(state: PaperPortfolioState = Depends(get_paper_portfolio_state)):
     if state is None:
         raise HTTPException(status_code=503, detail={"code": "portfolio_service_unavailable"})
@@ -116,7 +133,6 @@ async def paper_portfolio(state: PaperPortfolioState = Depends(get_paper_portfol
     return {"mode": "paper", "status": "configured", "snapshot": snapshot.model_dump(mode="json")}
 
 
-@app.post("/api/v1/risk/evaluate")
 async def risk_evaluation(
     payload: RiskEvaluationRouteRequest,
     evaluator=Depends(get_risk_evaluator),
@@ -135,7 +151,6 @@ async def risk_evaluation(
     return result.model_dump(mode="json")
 
 
-@app.post("/api/v1/strategy/evaluate", response_model=StrategyEvaluationResponse)
 async def strategy_evaluation(
     payload: StrategyEvaluationRequest,
     candle_fetcher=Depends(get_market_candle_fetcher),
@@ -207,7 +222,6 @@ async def strategy_evaluation(
     )
 
 
-@app.websocket("/ws/v1")
 async def websocket_endpoint(websocket: WebSocket):
     """Proxy one selected Coinbase ticker subscription to the browser client."""
     await websocket.accept()
@@ -301,6 +315,29 @@ async def websocket_endpoint(websocket: WebSocket):
         await asyncio.gather(forward_task, return_exceptions=True)
 
 
+def create_app(*, books: SQLiteBooks | None = None,
+               selected_book: tuple[str, str] | None = None) -> FastAPI:
+    if selected_book is not None and books is None:
+        raise ValueError("selecting a book requires a journal")
+    application = FastAPI(title="HapiCurrent", version="0.1.0")
+    application.state.paper_portfolio = PaperPortfolioState()
+    application.state.books = books
+    application.state.selected_book = selected_book
+    application.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+    application.get("/", include_in_schema=False)(serve_spa)
+    application.get("/api/v1/health")(health)
+    application.get("/api/v1/market/products")(market_products)
+    application.get("/api/v1/market/{symbol}/candles")(market_candles)
+    application.get("/api/v1/portfolio/paper")(paper_portfolio)
+    application.post("/api/v1/risk/evaluate")(risk_evaluation)
+    application.post("/api/v1/strategy/evaluate", response_model=StrategyEvaluationResponse)(strategy_evaluation)
+    application.websocket("/ws/v1")(websocket_endpoint)
+    return application
+
+
+app = create_app()
+
+
 if __name__ == "__main__":
     uvicorn.run(
         "run:app",
@@ -308,4 +345,3 @@ if __name__ == "__main__":
         port=int(os.environ.get("HAPI_PORT", "8081")),
         reload=os.environ.get("HAPI_RELOAD", "1") == "1",
     )
-

@@ -18,6 +18,25 @@ class WallSample:
         if type(self.remainder_ns) is not int or not 0 <= self.remainder_ns < 1000:
             raise ValueError("invalid nanosecond remainder")
 
+    @classmethod
+    def from_epoch_ns(cls, ns: int) -> "WallSample":
+        if type(ns) is not int:
+            raise TypeError("expected integer nanoseconds")
+        us, remainder = divmod(ns, 1000)
+        return cls(Instant(us), remainder)
+
+    def epoch_ns(self) -> int:
+        return self.instant.unix_us * 1000 + self.remainder_ns
+
+    def to_wire(self) -> dict:
+        return {"unix_us": self.instant.to_wire(), "remainder_ns": self.remainder_ns}
+
+    @classmethod
+    def from_wire(cls, value: dict) -> "WallSample":
+        if not isinstance(value, dict) or set(value) != {"unix_us", "remainder_ns"}:
+            raise ValueError("expected exact timestamp pair")
+        return cls(Instant.from_wire(value["unix_us"]), value["remainder_ns"])
+
 
 class Clock(Protocol):
     def wall(self) -> WallSample: ...
@@ -26,8 +45,7 @@ class Clock(Protocol):
 
 class SystemClock:
     def wall(self) -> WallSample:
-        unix_us, remainder_ns = divmod(time.time_ns(), 1000)
-        return WallSample(Instant(unix_us), remainder_ns)
+        return WallSample.from_epoch_ns(time.time_ns())
 
     def monotonic_ns(self) -> int:
         return time.monotonic_ns()

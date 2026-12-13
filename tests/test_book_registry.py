@@ -70,6 +70,6 @@ class BookRegistryTests(unittest.TestCase):
         result = self.books.open(opening(rows=(("USD", "9007199254740993.01", 2),)))
         self.assertEqual(result.to_wire(), {
             "mode": "paper", "account_id": "a", "book_id": "main",
-            "sequence": "1", "as_of_us": "-1",
+            "sequence": "1", "as_of_us": "-1", "as_of_remainder_ns": 0,
             "balances": [{"asset": "USD", "decimal_places": 2, "units": "900719925474099301"}],
         })

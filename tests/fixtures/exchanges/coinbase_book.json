@@ -1,0 +1,7 @@
+{
+  "family": "coinbase_advanced_trade",
+  "kind": "public_observation",
+  "source": "https://api.coinbase.com/api/v3/brokerage/market/product_book?product_id=BTC-USD&limit=5",
+  "observed_us": "1797127073281980",
+  "payload": {"pricebook":{"product_id":"BTC-USD","bids":[{"price":"47831.14","size":"0.00471068"},{"price":"47830.53","size":"0.00021099"},{"price":"47830.45","size":"0.00021099"},{"price":"47829.94","size":"0.00418137"},{"price":"47829.57","size":"0.00021099"}],"asks":[{"price":"47831.15","size":"0.01719292"},{"price":"47831.28","size":"0.00021099"},{"price":"47832.18","size":"0.20963078"},{"price":"47832.32","size":"0.00021099"},{"price":"47832.71","size":"0.00021099"}],"time":"2026-12-13T01:57:52.506467Z"},"last":"47831.145","mid_market":"47831.145","spread_bps":"0.002090687763","spread_absolute":"0.01"}
+}

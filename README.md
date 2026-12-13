@@ -1,6 +1,6 @@
 # HapiCurrent
 
-> **Time contract for new development — required; Python `Instant` and JavaScript codecs tested across SQLite and JSON; production ledger integration pending.** Persist domain instants as signed 64-bit Unix microseconds (UTC), with `_us` field names and decimal strings in JSON. Inject clocks, measure elapsed time with a monotonic clock, and order events by sequence, not timestamp. Existing v1 candles stay in seconds; existing date-time fields keep their wire formats. See [Time and ordering](SDK_Interfaces.md#time-and-ordering).
+> **Time contract for new development — required; signed i64 floor microseconds plus a nanosecond remainder for precision-sensitive evidence.** Persist domain instants as signed 64-bit Unix microseconds (UTC), with `_us` field names and decimal strings in JSON. Inject clocks, measure elapsed time with a monotonic clock, and order events by sequence, not timestamp. Existing v1 candles stay in seconds; existing date-time fields keep their wire formats. See [Time and ordering](SDK_Interfaces.md#time-and-ordering).
 
 HapiCurrent is an early-stage, modular crypto-trading project. Its current browser application is a local FastAPI-served SPA for market exploration. Trading, account data, and bot control are not connected to the page.
 
@@ -21,12 +21,14 @@ Legacy adapter, data-abstraction, portfolio-state, strategy, risk, and SDK-inter
 During development, Git commits identify the application and its internal modules as a unit. Keep module interfaces explicit and tested. Introduce separate module versions only when components ship independently.
 
 - Keep the existing HTTP (`/api/v1`) and WebSocket (`/ws/v1`) contracts stable. Introduce a new API version for breaking changes.
-- When persistent paper books are introduced, version the SQLite schema from the first release and test migrations against existing data.
+- Opening a configured v1 paper journal upgrades it transactionally to schema v2. Back up the database before upgrading; older binaries cannot read v2. Old remainders remain unknown. No configured journal is opened by default.
 - For reproducible simulated fills, record the fill model, configuration, input evidence and exact implementation revision. A Git commit identifies a clean build; mark modified builds separately.
 
 ## Current app status
 
-The active app provides public Coinbase market data, a scoped live ticker, request-time strategy and risk evaluation APIs, and an explicitly unconfigured paper-snapshot API. It does not yet simulate fills, maintain a paper ledger, run bots, connect exchange accounts, store credentials, or place orders. Exchange access remains public/read-only; live execution is not enabled.
+The default server provides public Coinbase data, strategy and risk evaluation, and an unconfigured paper portfolio. It does not simulate fills, run bots, connect accounts, store credentials or place orders.
+
+`backend.sqlite_books.SQLiteBooks(data_root, clock, asset_scales)` stores paper openings in `paper-books.sqlite3` under a caller-selected private directory outside the installation. `run.create_app(books=store, selected_book=(account_id, book_id))` enables the existing portfolio GET for that book only. No HTTP write route is installed. This is an opening journal, not a trading ledger. Keep configured instances private; selection is not authentication.
 
 ## Browser application shell (development)
 
@@ -50,6 +52,10 @@ Start the local app with:
 ```
 
 The default development port is `8081` (`HAPI_PORT` overrides it). The server binds to `127.0.0.1` only. `run.bat` remains available as a convenience launcher when `.venv` exists.
+
+## Offline exchange contracts
+
+`backend/exchange_evidence.py` normalizes selected Coinbase Advanced Trade and Kraken Spot fixtures without credentials or network calls. It does not replace the active Coinbase Exchange feed or authorize account actions. See [exchange evidence](SDK_Interfaces.md#offline-exchange-evidence).
 
 ## Tests
 

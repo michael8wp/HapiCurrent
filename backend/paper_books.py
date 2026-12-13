@@ -28,6 +28,7 @@ class OpeningSnapshot:
         return {
             "mode": "paper", "account_id": self.account_id, "book_id": self.book_id,
             "sequence": str(self.event.sequence), "as_of_us": self.event.processed_time_us.to_wire(),
+            "as_of_remainder_ns": self.event.processed_remainder_ns,
             "balances": [
                 {"asset": p.asset, "decimal_places": p.decimal_places, "units": str(p.units)}
                 for p in self.balances
@@ -56,9 +57,12 @@ class BookRegistry:
             return self._books[key]
         if key in self._books:
             raise ValueError("book already open")
-        received = self._clock.wall().instant
+        received = self._clock.wall()
         stream = json.dumps(key, separators=(",", ":"))
-        event = JournalEvent(stream, 1, request.command_id, received, self._clock.wall().instant)
+        processed = self._clock.wall()
+        event = JournalEvent(stream, 1, request.command_id, received.instant, processed.instant,
+                             received_remainder_ns=received.remainder_ns,
+                             processed_remainder_ns=processed.remainder_ns)
         postings = []
         for row in request.opening_balances:
             scale = self._scales.get(row.asset)

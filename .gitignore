@@ -1,5 +1,6 @@
 # Local-only historical references
 /Archived/
+/RustDesign/
 
 # Python environments and generated files
 .venv/

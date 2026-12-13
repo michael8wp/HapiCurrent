@@ -1,0 +1,7 @@
+{
+  "family": "coinbase_advanced_trade",
+  "kind": "public_observation",
+  "source": "https://api.coinbase.com/api/v3/brokerage/market/products/BTC-USD/ticker?limit=5",
+  "observed_us": "1797127076405583",
+  "payload": {"trades":[{"trade_id":"1184123099","product_id":"BTC-USD","price":"47834.3","size":"0.00000004","time":"2026-12-13T01:57:56.088608Z","side":"BUY","bid":"","ask":"","exchange":"coinbase"},{"trade_id":"1184123098","product_id":"BTC-USD","price":"47834.3","size":"0.00000015","time":"2026-12-13T01:57:56.084133Z","side":"BUY","bid":"","ask":"","exchange":"coinbase"},{"trade_id":"1184123097","product_id":"BTC-USD","price":"47834.3","size":"0.00000004","time":"2026-12-13T01:57:55.880339Z","side":"BUY","bid":"","ask":"","exchange":"coinbase"},{"trade_id":"1184123096","product_id":"BTC-USD","price":"47833.73","size":"0.00001099","time":"2026-12-13T01:57:55.694957Z","side":"SELL","bid":"","ask":"","exchange":"coinbase"},{"trade_id":"1184123095","product_id":"BTC-USD","price":"47833.73","size":"0.0002","time":"2026-12-13T01:57:55.683003Z","side":"SELL","bid":"","ask":"","exchange":"coinbase"}],"best_bid":"47834.3","best_ask":"47834.31"}
+}
