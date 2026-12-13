@@ -1,3 +1,6 @@
+import hashlib
+import json
+import os
 import sqlite3
 import unittest
 from contextlib import closing
@@ -30,6 +33,8 @@ class ResetArchiveTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.exports = self.root / 'exports'
+        self.exports.mkdir()
         self.clock = ManualClock(WallSample(Instant(1000), 7))
         self.store = self.connect()
         self.original = self.store.open(opening('main'))
@@ -39,6 +44,9 @@ class ResetArchiveTests(unittest.TestCase):
         self.profile = PaperProfile(self.scope, actions, actions,
                                     {a: Grant(True, Instant(10), Instant(10**9)) for a in actions})
         self.store.set_cost_policy(CostMethod.FIFO, command_id='global', initiator=MANUAL)
+
+    def target(self, name='export.json'):
+        return self.exports / name
 
     def connect(self):
         return SQLiteBooks(self.root, self.clock, {'USD': 2, 'BTC': 8})
@@ -195,7 +203,7 @@ class ResetArchiveTests(unittest.TestCase):
             db.execute('PRAGMA user_version=6')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (8,))
         self.assertEqual(migrated.allocation('parent', 'main', 'USD').bot_free_units('bot'), 20000)
         self.assertEqual(self.archive(store=migrated).last_sequence, 2)
         with closing(sqlite3.connect(self.store.path)) as db:
@@ -265,29 +273,30 @@ class ResetArchiveTests(unittest.TestCase):
         self.assertIn('permanent_deletion', warning.warnings)
         delete = self.store.delete_archive
         for confirmation in (None, '', 'nope'):
-            with self.subTest(confirmation=confirmation), self.assertRaisesRegex(ValueError, 'confirmation_required'):
-                delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=confirmation)
+            with self.subTest(confirmation=confirmation, export_path=self.target()), self.assertRaisesRegex(ValueError, 'confirmation_required'):
+                delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=confirmation, export_path=self.target())
         with self.assertRaisesRegex(ValueError, 'manual_user_required'):
-            delete('parent', 'main', command_id='del', initiator=Initiator.BOT, confirmation=warning.token)
+            delete('parent', 'main', command_id='del', initiator=Initiator.BOT, confirmation=warning.token, export_path=self.target())
         with self.assertRaisesRegex(ValueError, 'book_active'):
             self.store.deletion_warning('parent', 'keep')
         with self.assertRaisesRegex(ValueError, 'book_active'):
-            delete('parent', 'keep', command_id='del', initiator=MANUAL, confirmation=warning.token)
+            delete('parent', 'keep', command_id='del', initiator=MANUAL, confirmation=warning.token, export_path=self.target())
         with self.assertRaisesRegex(ValueError, 'confirmation_required'):
-            delete('parent', 'other', command_id='del', initiator=MANUAL, confirmation=warning.token)
+            delete('parent', 'other', command_id='del', initiator=MANUAL, confirmation=warning.token, export_path=self.target())
         stale = self.store.deletion_warning('parent', 'other')
         self.store.restore('parent', 'other', command_id='undo-o', initiator=MANUAL)
         other = self.archive('reset-o2', book='other')
         with self.assertRaisesRegex(ValueError, 'confirmation_required'):
-            delete('parent', 'other', command_id='del', initiator=MANUAL, confirmation=stale.token)
+            delete('parent', 'other', command_id='del', initiator=MANUAL, confirmation=stale.token, export_path=self.target())
         self.assertEqual(self.store.archive_status('parent', 'main').command_id, 'reset')
         self.clock.set_wall(WallSample(Instant(3000), 9))
-        deleted = delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=warning.token)
-        self.assertEqual(deleted, Deletion('parent', 'main', 'del', 'reset', 3, 1, Instant(3000), 9))
+        deleted = delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=warning.token, export_path=self.target())
+        digest = hashlib.sha256(self.target().read_bytes()).hexdigest()
+        self.assertEqual(deleted, Deletion('parent', 'main', 'del', 'reset', 3, 1, Instant(3000), 9, digest))
         fresh = self.connect()
-        self.assertEqual(delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=None), deleted)
+        self.assertEqual(delete('parent', 'main', command_id='del', initiator=MANUAL, confirmation=None, export_path=self.target()), deleted)
         with self.assertRaisesRegex(ValueError, 'command ID conflict'):
-            fresh.delete_archive('parent', 'other', command_id='del', initiator=MANUAL, confirmation=None)
+            fresh.delete_archive('parent', 'other', command_id='del', initiator=MANUAL, confirmation=None, export_path=self.target())
         self.assertIsNone(fresh.snapshot('parent', 'main'))
         self.assertIsNone(fresh.archive_status('parent', 'main'))
         for attempt in (lambda: fresh.restore('parent', 'main', command_id='back', initiator=MANUAL),
@@ -312,9 +321,164 @@ class ResetArchiveTests(unittest.TestCase):
             for sql in ("DELETE FROM funding WHERE book='keep'", "DELETE FROM openings WHERE book='other'",
                         "DELETE FROM archives WHERE book='other'", 'DELETE FROM deletions',
                         "UPDATE deletions SET trades=0",
-                        "INSERT INTO deletions SELECT account,'keep','raw',stream,archive,seq,trades,binding,0,0 "
+                        "INSERT INTO deletions SELECT account,'keep','raw',stream,archive,seq,trades,binding,0,0,'" + 'a' * 64 + "' "
+                        "FROM deletions",
+                        "INSERT INTO deletions SELECT account,'keep2','raw',stream,archive,seq,trades,binding,0,0,'zz' "
                         "FROM deletions",
                         "INSERT INTO cost_policies VALUES ('raw',2,'lifo','[]',0,0)"):
                 with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
                     db.execute(sql)
                 db.rollback()
+
+    def raw_rows(self, book='main'):
+        """Every row of one book straight from SQLite, integers as decimal strings."""
+        stream = self.original.event.stream_id
+        queries = {name: (f'SELECT * FROM {name} WHERE account=? AND book=? ORDER BY rowid', ('parent', book))
+                   for name in EVENTS + ('openings', 'archives', 'restores')}
+        queries['postings'] = ('SELECT * FROM postings WHERE stream=? ORDER BY idx', (stream,))
+        queries['cost_policies'] = ('SELECT * FROM cost_policies ORDER BY revision', ())
+        result = {}
+        with closing(sqlite3.connect(self.store.path)) as db:
+            for name, (sql, args) in queries.items():
+                cursor = db.execute(sql, args)
+                names = [c[0] for c in cursor.description]
+                result[name] = [{n: str(v) if isinstance(v, int) else v for n, v in zip(names, row)}
+                                for row in cursor]
+        return result
+
+    def prepare_archived(self):
+        self.fund('f1')
+        self.hold('h1')
+        self.release('r1', 'h1')
+        self.trade('t1')
+        self.archive()
+        return self.store.deletion_warning('parent', 'main')
+
+    def no_float(self, text):
+        def refuse(value):
+            raise AssertionError('float in export: ' + value)
+        return json.loads(text, parse_float=refuse, parse_constant=refuse)
+
+    def test_delete_writes_verified_lossless_export_before_deleting(self):
+        warning = self.prepare_archived()
+        before = self.raw_rows()
+        self.assertEqual((len(before['trades']), len(before['funding']), len(before['holds'])), (1, 1, 2))
+        deleted = self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                            confirmation=warning.token, export_path=self.target())
+        data = self.target().read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(deleted.export_sha256, digest)
+        self.assertEqual(os.listdir(self.exports), ['export.json'])
+        with closing(sqlite3.connect(self.store.path)) as db:
+            self.assertEqual(db.execute("SELECT export_sha256 FROM deletions WHERE book='main'").fetchone(), (digest,))
+            self.assertEqual(db.execute("SELECT count(*) FROM openings WHERE book='main'").fetchone(), (0,))
+        document = self.no_float(data.decode('utf-8'))
+        self.assertEqual((document['format'], document['version'], document['integers']),
+                         ('hapicurrent-paper-book-export', 1, 'decimal strings'))
+        self.assertEqual((document['account'], document['book'], document['stream'], document['archive']),
+                         ('parent', 'main', self.original.event.stream_id, 'reset'))
+        self.assertEqual(document['tables'], before)
+        self.assertEqual([p['units'] for p in document['tables']['postings']][:1], ['100000'])
+        self.assertEqual((document['last_sequence'], document['trades']), ('5', '1'))
+        self.assertEqual(self.connect().snapshot('parent', 'main'), None)
+
+    def test_export_failure_leaves_archived_book_intact(self):
+        warning = self.prepare_archived()
+        before, view = self.raw_rows(), self.view(self.store)
+        existing = self.target()
+        existing.write_text('keep me')
+        missing = self.exports / 'no-such-dir' / 'x.json'
+        not_a_dir = self.exports / 'file.txt'
+        not_a_dir.write_text('x')
+        for path, reason in ((existing, 'export_exists'), (self.exports, 'export_exists'),
+                             (missing, 'export_unwritable'), (not_a_dir / 'x.json', 'export_unwritable'),
+                             (None, 'invalid_export_path'), ('', 'invalid_export_path')):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
+                self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                          confirmation=warning.token, export_path=path)
+        self.assertEqual(existing.read_text(), 'keep me')
+        self.assertEqual(sorted(os.listdir(self.exports)), ['export.json', 'file.txt'])
+        self.assertEqual((self.raw_rows(), self.view(self.connect())), (before, view))
+        self.assertEqual(self.store.archive_status('parent', 'main').command_id, 'reset')
+        with closing(sqlite3.connect(self.store.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM deletions').fetchone(), (0,))
+        with self.assertRaisesRegex(ValueError, 'confirmation_required'):
+            self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                      confirmation='nope', export_path=self.target('never.json'))
+        self.assertFalse(self.target('never.json').exists())
+        done = self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                         confirmation=warning.token, export_path=self.target('ok.json'))
+        self.assertEqual(done.export_sha256, hashlib.sha256(self.target('ok.json').read_bytes()).hexdigest())
+
+    def test_database_failure_after_export_removes_the_file_and_keeps_the_book(self):
+        warning = self.prepare_archived()
+        before = self.raw_rows()
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("CREATE TRIGGER fail AFTER INSERT ON deletions BEGIN SELECT RAISE(ABORT,'injected'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'injected'):
+            self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                      confirmation=warning.token, export_path=self.target())
+        self.assertEqual(os.listdir(self.exports), [])
+        self.assertEqual(self.raw_rows(), before)
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('DROP TRIGGER fail')
+        done = self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                         confirmation=warning.token, export_path=self.target())
+        self.assertEqual(os.listdir(self.exports), ['export.json'])
+        self.assertIsNotNone(done.export_sha256)
+
+    def test_delete_retry_returns_stored_deletion_without_rewriting(self):
+        warning = self.prepare_archived()
+        first = self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                          confirmation=warning.token, export_path=self.target())
+        fresh = self.connect()
+        for confirmation in (None, 'anything'):
+            again = fresh.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                         confirmation=confirmation, export_path=self.target())
+            self.assertEqual(again, first)
+        self.target().unlink()
+        self.assertEqual(fresh.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                              confirmation=None, export_path=self.target()), first)
+        self.assertFalse(self.target().exists())
+        for book, path in (('main', 'other.json'), ('keep', 'export.json')):
+            with self.subTest(book=book, path=path), self.assertRaisesRegex(ValueError, 'command ID conflict'):
+                fresh.delete_archive('parent', book, command_id='del', initiator=MANUAL,
+                                     confirmation=None, export_path=self.target(path))
+        self.assertEqual(os.listdir(self.exports), [])
+
+    def downgrade_to_v7(self, db):
+        db.execute('DROP TRIGGER deletion_export')
+        db.execute('ALTER TABLE deletions DROP COLUMN export_sha256')
+        db.execute('PRAGMA user_version=7')
+
+    def test_upgrade_v7_to_v8_keeps_legacy_deletions_and_damaged_v7_stays(self):
+        warning = self.prepare_archived()
+        self.store.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                  confirmation=warning.token, export_path=self.target())
+        with closing(sqlite3.connect(self.store.path)) as db:
+            self.downgrade_to_v7(db)
+            db.execute('DROP TRIGGER prevent_UPDATE_deletions')
+            db.execute('''UPDATE deletions SET binding='["manual_user"]' ''')
+            db.execute("CREATE TRIGGER prevent_UPDATE_deletions BEFORE UPDATE ON deletions "
+                       "BEGIN SELECT RAISE(ABORT,'append-only journal'); END")
+            db.commit()
+            saved = db.execute("SELECT sql FROM sqlite_master WHERE name='deletion_order'").fetchone()[0]
+            db.execute('DROP TRIGGER deletion_order')
+            db.commit()
+            with self.assertRaises(ValueError):
+                self.connect()
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
+            self.assertNotIn('export_sha256', [c[1] for c in db.execute('PRAGMA table_info(deletions)')])
+            db.execute(saved)
+            db.commit()
+        migrated = self.connect()
+        with closing(sqlite3.connect(migrated.path)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (8,))
+            self.assertEqual(db.execute('SELECT export_sha256 FROM deletions').fetchone(), (None,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO deletions VALUES ('parent','x','c','s','a',1,0,'[]',0,0,NULL)")
+        legacy = migrated.delete_archive('parent', 'main', command_id='del', initiator=MANUAL,
+                                         confirmation=None, export_path=self.target('later.json'))
+        self.assertEqual((legacy.book_id, legacy.export_sha256), ('main', None))
+        self.assertFalse(self.target('later.json').exists())
+        self.assertEqual(migrated.cost_policy(), CostPolicy(CostMethod.FIFO, 1, True))

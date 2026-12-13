@@ -317,7 +317,7 @@ class PerformanceTests(unittest.TestCase):
             db.execute('PRAGMA user_version=5')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (8,))
         self.assertEqual(migrated.allocation('parent', 'main', 'USD').bot_free_units('bot'), 100)
         self.policy(CostMethod.FIFO, store=migrated)
         self.assertEqual(self.trade('b1', 'buy', BTC, 10000, store=migrated).event.sequence, 3)

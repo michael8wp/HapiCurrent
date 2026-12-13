@@ -61,7 +61,7 @@ class DeletionWarning:
 
 @dataclass(frozen=True, slots=True)
 class Deletion:
-    """A confirmed permanent deletion. Only this record remains; the book's rows are gone."""
+    """A confirmed permanent deletion. Only this record remains; the rows were exported first (SHA-256)."""
     account_id: str
     book_id: str
     command_id: str
@@ -70,3 +70,4 @@ class Deletion:
     trades: int
     deleted_us: Instant
     deleted_remainder_ns: int
+    export_sha256: str | None = None  # None only for a v7 deletion made before exports were required

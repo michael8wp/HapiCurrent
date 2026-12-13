@@ -68,7 +68,7 @@ class FundingJournalTests(unittest.TestCase):
             db.execute('PRAGMA user_version=2')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (8,))
         self.assertEqual(migrated.open(self.opening), self.original)
         self.assertEqual(self.fund(store=migrated).event.sequence, 2)
 

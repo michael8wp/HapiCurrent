@@ -9,6 +9,7 @@ from pathlib import Path
 from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
+from backend import archive_export
 from backend.archives import Archive, Deletion, DeletionWarning, Restoration
 from backend.performance import CostMethod, CostPolicy, TradeFill, report
 from backend.clocks import Clock
@@ -28,7 +29,7 @@ class SQLiteBooks:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 7:
+            if version == 8:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -50,9 +51,12 @@ class SQLiteBooks:
             if version == 5:
                 funding.upgrade_trades(db)
                 version = 6
-            if version != 6:
+            if version == 6:
+                funding.upgrade_archives(db)
+                version = 7
+            if version != 7:
                 raise ValueError("not an empty or supported paper journal")
-            funding.upgrade_archives(db)
+            funding.upgrade_exports(db)
 
     @staticmethod
     def _create_v1(db):
@@ -201,9 +205,9 @@ class SQLiteBooks:
 
     @staticmethod
     def _deletion(db, account, book):
-        row = db.execute('SELECT account,book,command,archive,seq,trades,deleted_us,deleted_ns FROM deletions '
+        row = db.execute('SELECT account,book,command,archive,seq,trades,deleted_us,deleted_ns,export_sha256 FROM deletions '
                          'WHERE account=? AND book=?', (account, book)).fetchone()
-        return None if row is None else Deletion(*row[:6], Instant(row[6]), row[7])
+        return None if row is None else Deletion(*row[:6], Instant(row[6]), row[7], row[8])
 
     def _not_deleted(self, db, account, book):
         if self._deletion(db, account, book) is not None:
@@ -565,32 +569,50 @@ class SQLiteBooks:
             db.execute('BEGIN')
             return self._warning(db, account_id, book_id)
 
-    def delete_archive(self, account_id, book_id, *, command_id, initiator, confirmation):
-        """Permanently delete one archived book after explicit confirmation (D3).
+    def delete_archive(self, account_id, book_id, *, command_id, initiator, confirmation, export_path):
+        """Permanently delete one archived book after confirmation and a verified export file (D3).
 
-        `confirmation` must equal the current DeletionWarning token. All of the book's rows go in one
-        transaction; other books are untouched. Only a deletion record stays, which keeps the book ID
-        retired and keeps the global cost policy locked if the book had trades. No export is made.
+        `confirmation` must equal the current DeletionWarning token. Before any row is removed, the book's
+        rows (and the global cost-policy history) are written to the new file `export_path` as lossless JSON,
+        fsynced, read back and hashed; an existing file is never replaced. The SHA-256 is stored on the
+        deletion record. Then all of the book's rows go in one transaction; other books are untouched. A
+        failure at any point leaves the book and the database as they were and removes the new file. An
+        identical retry returns the stored record without touching the file. Only the deletion record
+        stays, which retires the book ID and keeps the global cost policy locked if the book had trades.
         """
-        bound = self._lifecycle_command(command_id, initiator)
-        with closing(self._connect()) as db, db:
-            db.execute('BEGIN IMMEDIATE')
-            previous = db.execute('SELECT book,binding FROM deletions WHERE account=? AND command=?',
-                                  (account_id, command_id)).fetchone()
-            if previous is not None:
-                if previous != (book_id, bound):
-                    raise ValueError('command ID conflict')
-                return self._deletion(db, account_id, book_id)
-            warning = self._warning(db, account_id, book_id)
-            self._fresh_command(db, account_id, command_id)
-            if type(confirmation) is not str or confirmation != warning.token:
-                raise ValueError('confirmation_required')
-            stream = self._read(db, account_id, book_id).event.stream_id
-            now = self._clock.wall()
-            db.execute('INSERT INTO deletions VALUES (?,?,?,?,?,?,?,?,?,?)', (
-                account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
-                warning.trades, bound, now.instant.unix_us, now.remainder_ns))
-            db.execute('DELETE FROM postings WHERE stream=?', (stream,))
-            for table in ('trades', 'parent_events', 'holds', 'funding', 'restores', 'archives', 'openings'):
-                db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
-            return self._deletion(db, account_id, book_id)
+        self._lifecycle_command(command_id, initiator)
+        target = archive_export.export_target(export_path)
+        bound = json.dumps([initiator.value, str(target)])
+        written = False
+        with closing(self._connect()) as db:
+            try:
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    previous = db.execute('SELECT book,binding,export_sha256 FROM deletions '
+                                          'WHERE account=? AND command=?', (account_id, command_id)).fetchone()
+                    if previous is not None:
+                        if previous[0] != book_id or (previous[2] is not None and previous[1] != bound) or (
+                                previous[2] is None and previous[1] not in (bound, json.dumps([initiator.value]))):
+                            raise ValueError('command ID conflict')
+                        return self._deletion(db, account_id, book_id)
+                    warning = self._warning(db, account_id, book_id)
+                    self._fresh_command(db, account_id, command_id)
+                    if type(confirmation) is not str or confirmation != warning.token:
+                        raise ValueError('confirmation_required')
+                    stream = self._read(db, account_id, book_id).event.stream_id
+                    data = archive_export.build_export(db, account_id, book_id, stream, warning.archive_command_id,
+                                                       warning.last_sequence, warning.trades)
+                    digest = archive_export.write_export(target, data)
+                    written = True
+                    now = self._clock.wall()
+                    db.execute('INSERT INTO deletions VALUES (?,?,?,?,?,?,?,?,?,?,?)', (
+                        account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
+                        warning.trades, bound, now.instant.unix_us, now.remainder_ns, digest))
+                    db.execute('DELETE FROM postings WHERE stream=?', (stream,))
+                    for table in ('trades', 'parent_events', 'holds', 'funding', 'restores', 'archives', 'openings'):
+                        db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
+                    return self._deletion(db, account_id, book_id)
+            except BaseException:
+                if written:
+                    archive_export.remove_export(target)
+                raise

@@ -245,7 +245,7 @@ class ParentMoveTests(unittest.TestCase):
             db.execute('PRAGMA user_version=4')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (7,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (8,))
         self.assertEqual(self.state(migrated).bots, (BotShare('bot', 40, 10), BotShare('other', 20, 0)))
         self.assertEqual(self.parent_hold(store=migrated).event.sequence, 5)
         self.assertEqual(self.give_back(store=migrated).event.sequence, 6)

@@ -273,6 +273,29 @@ def upgrade_archives(db):
     db.execute('PRAGMA user_version=7')
 
 
+def upgrade_exports(db):
+    """v7 -> v8 under BEGIN IMMEDIATE: a deletion must carry the SHA-256 of its verified export file.
+
+    Deletions recorded under v7 have no export; they keep a NULL digest. New ones must have 64 lowercase hex.
+    """
+    expected = {f'prevent_DELETE_{t}' for t in _EVENTS + ('openings', 'archives', 'restores', 'postings')}
+    expected |= {'prevent_UPDATE_archives', 'prevent_UPDATE_restores', 'prevent_UPDATE_deletions',
+                 'prevent_DELETE_deletions', 'deleted_openings', 'archive_order', 'archive_without_holds',
+                 'restore_order', 'deletion_order', 'policy_locked'} | {f'archived_{t}' for t in _EVENTS}
+    if (not expected.issubset(_triggers(db))
+            or _columns(db, 'deletions') != 'account book command stream archive seq trades binding deleted_us deleted_ns'.split()
+            or _columns(db, 'archives') != 'account book command seq successor binding archived_us archived_ns'.split()
+            or _columns(db, 'restores') != 'account book command archive binding restored_us restored_ns'.split()):
+        raise ValueError('unexpected archive journal layout')
+    db.execute("""ALTER TABLE deletions ADD COLUMN export_sha256 TEXT CHECK(export_sha256 IS NULL OR
+        (length(export_sha256)=64 AND export_sha256 NOT GLOB '*[^0-9a-f]*'))""")
+    db.execute("""CREATE TRIGGER deletion_export BEFORE INSERT ON deletions
+        WHEN NEW.export_sha256 IS NULL OR length(NEW.export_sha256) != 64
+          OR NEW.export_sha256 GLOB '*[^0-9a-f]*'
+        BEGIN SELECT RAISE(ABORT,'export digest required'); END""")
+    db.execute('PRAGMA user_version=8')
+
+
 def policy_locked(db):
     """The first trade anywhere locks D2 forever, including trades in later deleted archives."""
     return db.execute('SELECT EXISTS (SELECT 1 FROM trades) OR '
