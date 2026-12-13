@@ -23,6 +23,8 @@ Book IDs and command IDs are scoped to the parent account. Retrying the same val
 
 ## Paper capability status
 
+`PaperProfile.check` reports evidence separately from the effective `reason`. States: `unsupported` (venue or adapter), `not_applicable` (irrelevant to target), `not_exposed` (not queryable), `unknown` (missing, future or inconclusive), `stale` (expired), `denied` (explicit negative) and `granted`. Denial retains the `exchange_restricted` reason. A local veto leaves the evidence granted but makes `available` false. `Unresolved` carries a time-bounded non-grant; raw exchange observations are never grants. Results include observation/expiry and snapshot revision where known. Wrong-scope results disclose neither timestamps nor revision. Catalog membership assumes a complete simulated catalog, not partial live discovery.
+
 `backend/capabilities.py` evaluates simulated, in-memory profiles, not real credentials. Each profile belongs to one venue/account/portfolio/bot/credential reference. Check an exact asset or product and operation at an injected `Instant`. The venue catalog and adapter support are separate from the full grant snapshot. Refresh with an increasing revision; omitted grants become unknown. Evidence applies from observation until (excluding) expiry. Local restrictions survive refresh and can only narrow permissions. `max_units` is the stricter supplied ceiling in action-specific atomic units; absence is not proof of unlimited funds. The caller must enforce limits and risk checks separately. This module never executes actions or schedules discovery.
 
 ## Scope and safety
