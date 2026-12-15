@@ -10,7 +10,7 @@ from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
 from backend import archive_export
-from backend import fill_store, market_store
+from backend import admission_store, fill_store, market_store
 from backend.fill_store import FillSimulationStore
 from backend.archives import Archive, Deletion, DeletionWarning, Restoration
 from backend.market_store import MarketEvidenceStore
@@ -33,7 +33,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 11:
+            if version == 12:
+                admission_store.extend(db)  # earlier uncommitted v12 layouts gain the exposure ceiling
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -67,9 +68,12 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             if version == 9:
                 market_store.upgrade(db)
                 version = 10
-            if version != 10:
+            if version == 10:
+                fill_store.upgrade(db)
+                version = 11
+            if version != 11:
                 raise ValueError("not an empty or supported paper journal")
-            fill_store.upgrade(db)
+            admission_store.upgrade(db)
 
     @staticmethod
     def _create_v1(db):
@@ -631,7 +635,7 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
                         account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
                         warning.trades, bound, now.instant.unix_us, now.remainder_ns, digest))
                     db.execute('DELETE FROM postings WHERE stream=?', (stream,))
-                    for table in ('sim_evaluations', 'order_events', 'orders', 'trades', 'parent_events', 'holds', 'funding', 'restores',
+                    for table in ('order_admissions', 'sim_evaluations', 'order_events', 'orders', 'trades', 'parent_events', 'holds', 'funding', 'restores',
                                   'archives', 'openings'):
                         db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
                     return self._deletion(db, account_id, book_id)

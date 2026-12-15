@@ -26,14 +26,14 @@ class OrderSide(Enum):
 
 class OrderType(Enum):
     LIMIT = 'limit'
-    MARKET = 'market'  # Rejected until EX-02/D4 define depth and reservation for it.
+    MARKET = 'market'  # EX-04: accepted for submission and reservation; fills come from the EX-03 model.
 
 
 class TimeInForce(Enum):
     GTC = 'gtc'
     GTD = 'gtd'
-    IOC = 'ioc'  # Rejected until EX-04 can match immediately.
-    FOK = 'fok'  # Rejected until EX-04 can match immediately.
+    IOC = 'ioc'  # EX-04: accepted for submission; the EX-03 model cancels any unmatched remainder.
+    FOK = 'fok'  # EX-04: accepted for submission; the EX-03 model fills all or nothing.
 
 
 class TradingMode(Enum):
@@ -63,7 +63,8 @@ def _units(value, zero=False) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class OrderIntent:
-    """One paper limit order request. client_order_id is the idempotency key in the account.
+    """One paper order request, limit or market (market orders carry no limit price).
+    client_order_id is the idempotency key in the account.
 
     bot_id None is a manual parent order (initiator must be the manual user); a bot order must come
     from that bot (BOT or SCHEDULER). limit_price is decimal text, whole quote per whole base.
@@ -105,6 +106,8 @@ class OrderIntent:
                 raise ValueError('invalid order enum')
         if not _units(self.base_units):
             raise ValueError('invalid order units')
+        if self.order_type is OrderType.MARKET and self.limit_price is not None:
+            raise ValueError('market orders have no limit price')
         if self.limit_price is not None and (type(self.limit_price) is not str
                                              or not _PRICE.fullmatch(self.limit_price)
                                              or Fraction(self.limit_price) <= 0):
@@ -128,7 +131,12 @@ class OrderIntent:
         return Fraction(self.limit_price) * 10**self.quote_places / 10**self.base_places
 
     def reserve(self, remaining: int) -> tuple[str, int, int]:
-        """(asset, scale, units) to hold for the unfilled units: quote rounded up for buys, base for sells."""
+        """(asset, scale, units) to hold for the unfilled units: quote rounded up for buys, base for sells.
+
+        The limit principal only; EX-04 admission adds the fee allowance or uses the market-buy cap.
+        """
+        if self.limit_price is None:
+            raise ValueError('market orders reserve through EX-04 admission')
         if self.side is OrderSide.BUY:
             return self.quote, self.quote_places, math.ceil(remaining * self.ratio())
         return self.base, self.base_places, remaining
@@ -171,15 +179,14 @@ def rejection(intent: OrderIntent, scales: dict, now) -> str | None:
 
     now is the writer's wall sample (instant plus nanosecond remainder).
     """
-    if intent.order_type is not OrderType.LIMIT:
-        return 'unsupported_order_type'
-    if intent.time_in_force not in (TimeInForce.GTC, TimeInForce.GTD):
-        return 'unsupported_time_in_force'
+    if intent.order_type is OrderType.MARKET:
+        if intent.time_in_force not in (TimeInForce.IOC, TimeInForce.FOK):
+            return 'unsupported_time_in_force'
     if (intent.time_in_force is TimeInForce.GTD) != (intent.expires_us is not None):
         return 'invalid_expiry'
     if expired_at(intent, now.instant.unix_us, now.remainder_ns):
         return 'invalid_expiry'
-    if intent.limit_price is None:
+    if intent.limit_price is None and intent.order_type is not OrderType.MARKET:
         return 'limit_price_required'
     if scales.get(intent.base) != intent.base_places or scales.get(intent.quote) != intent.quote_places:
         return 'unsupported_product'
@@ -187,7 +194,11 @@ def rejection(intent: OrderIntent, scales: dict, now) -> str | None:
 
 
 def fill_violation(intent: OrderIntent, base_units: int, quote_units: int) -> bool:
-    """True when the fill price is worse than the limit (exact comparison)."""
+    """True when the fill price is worse than the limit (exact comparison). Market orders have
+    no limit; their bound is the all-in quote cap checked by EX-04 admission.
+    """
+    if intent.order_type is OrderType.MARKET:
+        return False
     bound = base_units * intent.ratio()
     return quote_units > bound if intent.side is OrderSide.BUY else quote_units < bound
 
