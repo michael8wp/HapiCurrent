@@ -86,6 +86,8 @@ class StrategySignal(ContractModel):
     timestamp: datetime
     timeframe: Timeframe
     entry_price: PositiveFinite | None = None
+    # COR-02 follow-up (Kryso 2026-12-15): stable ID of the originating signal; None for external signals.
+    signal_id: str | None = None
 
 
 class RiskEvaluationRequest(ContractModel):
@@ -161,6 +163,9 @@ class StrategyEvaluationResponse(ContractModel):
     evaluated_at: datetime
     data_source: Literal["coinbase"]
     signal: StrategySignal | None = None
+    # COR-02: stale and incomplete as for freshness; "no_setup" when a breakout is blocked by a gate;
+    # "no_signal" when there is no breakout; None when an injected evaluator gives no outcome.
+    outcome: Literal["signal", "no_signal", "no_setup", "stale", "incomplete"] | None = None
 
 
 class RiskEvaluationRouteRequest(ContractModel):

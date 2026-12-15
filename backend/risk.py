@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 
+from backend.strategy import TIMEFRAME_SECONDS, max_signal_age_candles
 from contracts import (
     RiskEvaluationContext,
     RiskEvaluationRequest,
@@ -72,6 +73,30 @@ def evaluate_risk(
             code="INVALID_QUOTE_TIME",
             message="Evaluation and quote timestamps must include a timezone.",
         )
+    if request.signal.timestamp.tzinfo is None or request.signal.timestamp.utcoffset() is None:
+        return _result(
+            "needs_input",
+            code="INVALID_SIGNAL_TIME",
+            message="The signal timestamp must include a timezone.",
+        )
+    if request.signal.timestamp > evaluated_at:
+        return _result(
+            "rejected",
+            code="FUTURE_SIGNAL",
+            message="The signal timestamp is later than the evaluation time.",
+        )
+    # Signal age in candles of the signal's own timeframe: candles of that timeframe that closed after
+    # the signal timestamp (0 until the next one closes). Strict (Kryso 2026-12-15): a maximum of N
+    # candles accepts only age < N, so the default 1 accepts only age 0 and 2 accepts ages 0 and 1.
+    seconds = TIMEFRAME_SECONDS.get(request.signal.timeframe)
+    if seconds is not None:
+        age = int(evaluated_at.timestamp() // seconds) - int(request.signal.timestamp.timestamp() // seconds)
+        if age >= max_signal_age_candles(request.signal.strategy_id):
+            return _result(
+                "rejected",
+                code="STALE_SIGNAL",
+                message="The signal has reached or passed the strategy's maximum signal age in candles.",
+            )
     quote_age = Decimal(str((evaluated_at - request.quote_time).total_seconds()))
     if quote_age < 0:
         return _result(
