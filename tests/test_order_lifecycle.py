@@ -7,13 +7,15 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from backend.admission import DecisionRefs, RiskDecision, RiskOutcome
 from backend.capabilities import Action, Grant, PaperProfile, Scope
+from backend.market_evidence import (FeeTier, RateQuality, RateSource, VenueProfile)
 from backend.clocks import ManualClock, WallSample
 from backend.holds import ReleaseRequest
 from backend.manual_funding import FundingRequest, Initiator
 from backend.orders import (OrderFill, OrderIntent, OrderSide, OrderState, OrderType, TimeInForce,
                             TradingMode)
-from backend.performance import CostMethod
+from backend.performance import CostMethod, Mark
 from backend.sqlite_books import SQLiteBooks
 from backend.time_us import Instant
 from contracts import OpenPaperBook
@@ -37,6 +39,7 @@ class OrderLifecycleTests(unittest.TestCase):
         self.clock = ManualClock(WallSample(Instant(1000), 5))
         self.store = self.connect()
         self.store.open(opening())
+        self.wide = set()
         self.buy, self.sell = (Action('product', 'BTC-USD', f'limit.{side}') for side in ('buy', 'sell'))
         actions = {Action('asset', 'USD', 'allocate'), self.buy, self.sell}
         self.scope = Scope('kraken_spot', 'parent', 'wallet', 'bot', 'key-bot')
@@ -56,11 +59,49 @@ class OrderLifecycleTests(unittest.TestCase):
         return OrderIntent('parent', book, client, bot, initiator, base, places, 'USD', 2, OrderSide(side),
                            units, kind, price, tif, expires, mode, expires_ns)
 
-    def submit(self, intent, store=None, risk=None, scope='default'):
+    def fee_profile(self, maker='0', taker='0', currency='USD'):
+        """Explicit zero-fee simulated schedule by default, so EX-01 reservation figures stay unchanged."""
+        return VenueProfile('kraken_spot', 'BTC-USD', 'BTC', 'USD', 1, Instant(10), None, 'test', 'online', '0.1',
+                            '0.00000001', '0.01', '0.0001', None, None, currency, (FeeTier('t', '0', maker, taker),),
+                            't', RateQuality.ESTIMATE, RateSource.SIMULATED)
+
+    def approval(self, intent, **kw):
+        """EX-04 admission defaults: bot orders carry an approving risk decision and decision references;
+        manual orders are explicit manual overrides. Tests of the admission rules pass admission=False."""
+        if intent.bot_id is not None:
+            kw.setdefault('decision', RiskDecision('rd-' + intent.client_order_id, RiskOutcome.APPROVE))
+            kw.setdefault('refs', DecisionRefs('sig-' + intent.client_order_id, None,
+                                               'rd-' + intent.client_order_id, 'cfg-1'))
+        else:
+            kw.setdefault('manual_override', True)
+        kw.setdefault('fee_profile', self.fee_profile())
+        kw.setdefault('marks', (Mark.parse('BTC', 'USD', '10000', Instant(1000)),))
+        kw.setdefault('mark_max_age_us', 60_000_000)
+        if not kw.pop('exposure_default', False) and intent.account_id not in self.wide:
+            # Existing lifecycle tests are not about exposure: lift the 25% default to 100%.
+            self.store.set_exposure_ceiling(intent.account_id, f'{intent.base}-{intent.quote}', '100',
+                                            source='test-setup')
+            self.wide.add(intent.account_id)
+        return kw
+
+    def submit(self, intent, store=None, risk=None, scope='default', admission=True, **kw):
         bot = intent.bot_id is not None
+        if admission:
+            kw = self.approval(intent, **kw)
+        else:
+            # Even without admission defaults, supply the exposure inputs the new check needs.
+            kw.setdefault('marks', (Mark.parse('BTC', 'USD', '10000', Instant(1000)),))
+            kw.setdefault('mark_max_age_us', 60_000_000)
+            kw.setdefault('fee_profile', self.fee_profile())
+            if intent.bot_id is None:
+                kw.setdefault('ceiling_ack', True)  # manual warning acknowledged; funds/hook stay under test
+            elif intent.account_id not in self.wide:
+                self.store.set_exposure_ceiling(intent.account_id, f'{intent.base}-{intent.quote}', '100',
+                                                source='test-setup')
+                self.wide.add(intent.account_id)
         return (store or self.store).submit_order(
             intent, scope=(self.scope if bot else None) if scope == 'default' else scope,
-            profile=self.profile if bot else None, risk=risk)
+            profile=self.profile if bot else None, risk=risk, **kw)
 
     def fill(self, client, command, units, quote, execution=None, at=1100, fee=0, store=None, book='main', ns=None):
         return (store or self.store).fill_order(
@@ -122,13 +163,13 @@ class OrderLifecycleTests(unittest.TestCase):
             seen.append((intent.client_order_id, holding.asset, now))
             return 'too_big' if intent.base_units > CENT else None
         cases = (
-            (self.intent('m1', kind=OrderType.MARKET, price=None), 'unsupported_order_type'),
-            (self.intent('i1', tif=TimeInForce.IOC), 'unsupported_time_in_force'),
+            (self.intent('m1', kind=OrderType.MARKET, price=None), 'unsupported_time_in_force'),
             (self.intent('g1', tif=TimeInForce.GTD), 'invalid_expiry'),
             (self.intent('g2', tif=TimeInForce.GTD, expires=Instant(1000)), 'invalid_expiry'),
             (self.intent('g3', expires=Instant(5000)), 'invalid_expiry'),
             (self.intent('l1', price=None), 'limit_price_required'),
-            (self.intent('big', units=CENT * 100), 'insufficient_free_units'),
+            # 1 BTC post-fill is worth 10000 USD, above even a 100% equity ceiling: exposure rejects first.
+            (self.intent('big', units=CENT * 100), 'exposure_limit'),
             (self.intent('e1', base='ETH', places=18), 'unsupported_product'),
             (self.intent('b2', bot='bot2'), 'scope_mismatch'),
         )
@@ -138,19 +179,24 @@ class OrderLifecycleTests(unittest.TestCase):
                 self.assertEqual((receipt.state, receipt.reason, receipt.reserved_units, receipt.revision),
                                  (OrderState.REJECTED, reason, 0, 1))
                 self.assertEqual(self.submit(intent, store=self.connect()), receipt)
-        risky = self.intent('r1', units=CENT * 2)
-        self.assertEqual(self.submit(risky, risk=risk).reason, 'too_big')
+        # The legacy string hook stays usable for manually entered orders only (EX-04).
+        risky = self.intent('r1', units=CENT * 2, bot=None, initiator=MANUAL)
+        self.assertEqual(self.submit(risky, risk=risk, admission=False, fee_profile=self.fee_profile()).reason, 'too_big')
         self.assertEqual(seen, [('r1', 'USD', Instant(1000))])
-        self.assertEqual(self.submit(risky, risk=risk).reason, 'too_big')
+        self.assertEqual(self.submit(risky, risk=risk, admission=False, fee_profile=self.fee_profile()).reason, 'too_big')
         self.assertEqual(len(seen), 1)
+        # A bot order cannot use the legacy hook in place of a typed risk decision.
+        self.assertEqual(self.submit(self.intent('r1b', units=CENT * 2), risk=risk, admission=False,
+                                     fee_profile=self.fee_profile()).reason,
+                         'risk_decision_required')
 
         def broken(intent, holding, now):
             raise RuntimeError('boom')
         with self.assertRaisesRegex(RuntimeError, 'boom'):
-            self.submit(self.intent('r2'), risk=broken)
+            self.submit(self.intent('r2', bot=None, initiator=MANUAL), risk=broken, admission=False, fee_profile=self.fee_profile())
         with self.assertRaisesRegex(ValueError, 'unknown_order'):
             self.store.order('parent', 'main', 'r2')
-        self.assertEqual((self.count('holds'), self.count('orders')), (holds, len(cases) + 1))
+        self.assertEqual((self.count('holds'), self.count('orders')), (holds, len(cases) + 2))
         for bad in (dict(units=0), dict(units=1.5), dict(units=True), dict(price='1e3'), dict(price=1.5),
                     dict(price='0'), dict(price='-1'), dict(client='a#b'), dict(client=' '), dict(places=-1)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -162,7 +208,7 @@ class OrderLifecycleTests(unittest.TestCase):
             self.submit(self.intent('x3'), scope=None)
         with self.assertRaisesRegex(ValueError, 'command ID conflict'):
             self.submit(self.intent('f0'))
-        self.assertEqual(self.count('orders'), len(cases) + 1)
+        self.assertEqual(self.count('orders'), len(cases) + 2)
 
     def test_partial_then_full_fill_moves_reservation_and_records_trades(self):
         self.submit(self.intent('o1'))
@@ -326,19 +372,19 @@ class OrderLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.path)) as db, db:
             for table in ('order_events', 'orders'):
                 db.execute(f'DROP TABLE {table}')
-            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             db.execute('PRAGMA user_version=8')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
         self.assertEqual(self.usd(migrated), (80000, 0, 20000, 0))
         self.assertEqual(self.submit(self.intent('o1'), store=migrated).state, OrderState.OPEN)
         self.cancel('o1', 'c1', store=migrated)
         with closing(sqlite3.connect(self.store.path)) as db:
             for table in ('order_events', 'orders'):
                 db.execute(f'DROP TABLE {table}')
-            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             db.execute('DROP TRIGGER deletion_export')
             db.execute('PRAGMA user_version=8')

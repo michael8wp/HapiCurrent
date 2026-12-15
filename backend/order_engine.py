@@ -6,7 +6,10 @@ with the hold, release and trade events in the book stream. Paper only; no venue
 """
 
 from contextlib import closing, nullcontext
+from dataclasses import replace
+from fractions import Fraction
 import json
+import math
 
 from backend import funding_journal as funding
 from backend.holds import HoldRequest, ParentHoldRequest, check_hold, check_parent_hold
@@ -16,6 +19,12 @@ from backend.orders import (OrderEvent, OrderFill, OrderIntent, OrderReceipt, Or
                             rejection, valid_id)
 from backend.performance import TradeFill
 from backend.capabilities import Action
+from backend.admission import (DEFAULT_EXPOSURE_PERCENT, DEFAULT_TOTAL_EXPOSURE_PERCENT, TOTAL_KEY,
+                               NOT_EVALUATED, AdmissionRecord, DecisionRefs,
+                               ExposureCeilingChange, ExposureCheck, RiskDecision, RiskOutcome, TradingState,
+                               check_product, exposure_percent)
+from backend.performance import Mark
+from backend.market_evidence import RateQuality, VenueProfile, conformance, exact, fee_estimate
 from backend.time_us import Instant
 
 _ORDER = ('SELECT account,book,client,bot,initiator,payload,binding,side,base,base_scale,quote,quote_scale,'
@@ -66,9 +75,15 @@ class OrderEngine:
     @staticmethod
     def _intent(row):
         p = json.loads(row[5])
-        return OrderIntent(p[0], p[1], p[2], p[3], Initiator(p[4]), p[5], p[6], p[7], p[8], OrderSide(p[9]),
-                           int(p[10]), OrderType(p[11]), p[12], TimeInForce(p[13]),
-                           None if p[14] is None else Instant(p[14]), TradingMode(p[15]), p[16])
+        intent = OrderIntent(p[0], p[1], p[2], p[3], Initiator(p[4]), p[5], p[6], p[7], p[8], OrderSide(p[9]),
+                           int(row[12]), OrderType(p[11]), p[12], TimeInForce(p[13]),
+                            None if p[14] is None else Instant(p[14]), TradingMode(p[15]), p[16])
+        return intent
+
+    @staticmethod
+    def _effective(db, intent):
+        """orders.units already holds the approved base units (a recorded risk resize changes it)."""
+        return intent
 
     def _receipt(self, db, account, book, client, revision=None):
         row = self._order_row(db, account, book, client)
@@ -77,7 +92,7 @@ class OrderEngine:
                                   (account, client)).fetchone()[0]
         event = db.execute(_EVENT + 'WHERE account=? AND client=? AND revision=?',
                            (account, client, revision)).fetchone()
-        intent = self._intent(row)
+        intent = self._effective(db, self._intent(row))
         kind, filled, hold = event[2], int(event[5]), event[6]
         state = {'accepted': OrderState.OPEN, 'rejected': OrderState.REJECTED, 'cancelled': OrderState.CANCELLED,
                  'expired': OrderState.EXPIRED}.get(kind)
@@ -124,8 +139,35 @@ class OrderEngine:
         funding.append(db, journal, kind, command, hold, json.dumps(['order', intent.client_order_id]),
                        bot, asset, scale, units, received, processed)
 
+    def _reservation(self, db, intent, remaining):
+        """(asset, scale, units) held for the unfilled units, from the admission record when there is one.
+
+        Limit buy: remaining principal plus a proportional share of the fee allowance recorded at
+        admission. Market buy: the unused part of the all-in quote cap. Market sell: remaining base.
+        Orders recorded before v12 keep the EX-01 principal-only reservation.
+        """
+        row = db.execute('SELECT reserved, fee_allowance, quote_cap FROM order_admissions WHERE account=? AND client=?',
+                         (intent.account_id, intent.client_order_id)).fetchone()
+        if row is None:
+            return intent.reserve(remaining)
+        reserved, allowance, cap = row
+        if intent.order_type is OrderType.MARKET and intent.side is OrderSide.BUY:
+            spent = db.execute("SELECT t.quote_units, t.fee_units, t.fee_asset FROM order_events e JOIN trades t "
+                               "ON t.account=e.account AND t.execution=e.execution WHERE e.account=? AND e.client=? "
+                               "AND e.kind='filled'", (intent.account_id, intent.client_order_id)).fetchall()
+            used = sum(int(q) + (int(f) if f is not None and a == intent.quote else 0) for q, f, a in spent)
+            left = max(int(cap) - used, 1)
+            return intent.quote, intent.quote_places, left
+        if intent.side is OrderSide.BUY:
+            principal = math.ceil(remaining * intent.ratio())
+            share = math.ceil(int(allowance) * remaining / intent.base_units) if intent.base_units else 0
+            return intent.quote, intent.quote_places, principal + share
+        if intent.order_type is OrderType.MARKET:
+            return intent.base, intent.base_places, remaining
+        return intent.reserve(remaining)
+
     def _hold(self, db, journal, intent, remaining, command, received, processed):
-        asset, scale, units = intent.reserve(remaining)
+        asset, scale, units = self._reservation(db, intent, remaining)
         if units > funding.free_units(journal, intent.bot_id, asset):
             raise ValueError('insufficient_free_units')
         kind = 'parent_hold' if intent.bot_id is None else 'hold'
@@ -133,8 +175,19 @@ class OrderEngine:
                        intent.bot_id, asset, scale, units, received, processed)
 
     # ---- submit ------------------------------------------------------------------------------
-    def submit_order(self, intent, *, scope=None, profile=None, risk=None):
-        """Accept (reserving through a PB-03 hold) or durably reject one paper order."""
+    def submit_order(self, intent, *, scope=None, profile=None, risk=None, decision=None, refs=None,
+                     manual_override=False, would_have=None, fee_profile=None, quote_cap_units=None,
+                     trading_state=None, marks=(), mark_max_age_us=None, ceiling_ack=False):
+        """Accept (reserving through a PB-03 hold) or durably reject one paper order.
+
+        EX-04 admission, inside one BEGIN IMMEDIATE under the profile's policy lock:
+        1. paused bot (cancel-only): new submits are rejected; 2. order shape; 3. venue rules and
+        permission (profile status); 4. effective permission ceiling on base units (COR-01, reject only);
+        5. strategy risk approval: a typed RiskDecision is mandatory for bot orders; a manual order
+        without one is admitted only when explicitly marked manual_override; 6. reservation including
+        the worst-case taker fee (limit buys) or the all-in quote cap (market buys); 7. free funds.
+        The legacy string risk hook stays usable for manually entered orders only.
+        """
         if not isinstance(intent, OrderIntent):
             raise ValueError('invalid order intent')
         if intent.mode is not TradingMode.PAPER:
@@ -143,52 +196,564 @@ class OrderEngine:
             raise ValueError('initiator_mismatch')
         if intent.bot_id is not None and (scope is None or profile is None):
             raise ValueError('scope_required')
-        bound = funding.binding(scope if intent.bot_id is not None else intent.initiator)
+        if decision is not None and not isinstance(decision, RiskDecision):
+            raise ValueError('invalid risk decision')
+        if refs is not None and not isinstance(refs, DecisionRefs):
+            raise ValueError('invalid decision references')
+        if type(manual_override) is not bool:
+            raise ValueError('invalid manual override mark')
+        if would_have is not None and would_have != NOT_EVALUATED and would_have not in \
+                tuple(o.value for o in RiskOutcome):
+            raise ValueError('invalid would-have decision')
+        if fee_profile is not None and not isinstance(fee_profile, VenueProfile):
+            raise ValueError('invalid fee profile')
+        if quote_cap_units is not None and (type(quote_cap_units) is not int or not 1 <= quote_cap_units < 2**63):
+            raise ValueError('invalid quote cap')
+        if trading_state is not None and not isinstance(trading_state, TradingState):
+            raise ValueError('invalid trading state')
+        if type(ceiling_ack) is not bool:
+            raise ValueError('invalid ceiling acknowledgement')
+        marks = tuple(marks)
+        if not all(isinstance(m, Mark) for m in marks) or \
+                len({(m.base, m.quote) for m in marks}) != len(marks):
+            raise ValueError('expected one mark per pair')
+        if mark_max_age_us is not None and (type(mark_max_age_us) is not int or mark_max_age_us < 0):
+            raise ValueError('invalid mark age')
+        bot = intent.bot_id is not None
+        admission_bound = json.dumps([
+            None if decision is None else [decision.decision_id, decision.outcome.value, decision.approved_base_units,
+                                           decision.policy_revision, decision.reason],
+            None if refs is None else [refs.strategy_signal_id, refs.suite_decision_id, refs.risk_decision_id,
+                                       refs.configuration_revision],
+            manual_override, would_have, None if fee_profile is None else fee_profile.to_wire(), quote_cap_units,
+            None if trading_state is None else trading_state.value, ceiling_ack,
+            sorted([[m.base, m.quote, str(m.price), m.observed.unix_us] for m in marks]),
+            mark_max_age_us], sort_keys=True)
+        bound = funding.binding(scope if bot else intent.initiator)
         account, book, client = intent.account_id, intent.book_id, intent.client_order_id
         hold_command = client + '#hold'
         received = self._clock.wall()
-        policy = profile.stable_policy() if intent.bot_id is not None else nullcontext()
+        policy = profile.stable_policy() if bot else nullcontext()
         with closing(self._connect()) as db, policy, db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT book,payload,binding FROM orders WHERE account=? AND client=?',
                                   (account, client)).fetchone()
             if previous is not None:
-                if previous != (book, intent.payload(), bound):
+                if previous[:2] != (book, intent.payload()):
+                    raise ValueError('command ID conflict')
+                stored = db.execute('SELECT binding FROM order_admissions WHERE account=? AND client=?',
+                                    (account, client)).fetchone()
+                if previous[2] != bound or (stored is not None and stored[0] != admission_bound):
                     raise ValueError('command ID conflict')
                 return self._receipt(db, account, book, client)
             journal = self._order_journal(db, account, book, (client, hold_command))
             processed = self._clock.wall()
             now = processed.instant
-            reason = rejection(intent, self._scales, processed)
-            if reason is None:
-                asset, scale, units = intent.reserve(intent.base_units)
-                if asset not in journal.scales:
-                    reason = 'insufficient_free_units'
-                else:
-                    holding = self._holding(journal, asset)
-                    if intent.bot_id is None:
-                        reason = check_parent_hold(ParentHoldRequest(account, book, asset, scale, units), holding)
-                    else:
-                        status = check_hold(HoldRequest(account, book, intent.bot_id, asset, scale, units),
-                                            FundingState(account, book, scope, holding), profile,
-                                            Action('product', intent.product, intent.action), now)
-                        reason = None if status.available else status.reason
-                    if reason is None and risk is not None:
-                        verdict = risk(intent, holding, now)
-                        if verdict is not None:
-                            reason = verdict if isinstance(verdict, str) and verdict else 'risk_denied'
+            result = self._admit(db, journal, intent, scope, profile, risk, decision, refs, manual_override,
+                                 would_have, fee_profile, quote_cap_units, trading_state, processed,
+                                 marks, mark_max_age_us, ceiling_ack)
+            reason, approved, ceiling, reservation, allowance = result[:5]
             db.execute('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
                 account, book, client, intent.bot_id, intent.initiator.value, intent.payload(), bound,
                 intent.side.value, intent.base, intent.base_places, intent.quote, intent.quote_places,
-                str(intent.base_units), intent.limit_price, intent.time_in_force.value,
+                str(approved if reason is None and approved is not None else intent.base_units),
+                intent.limit_price, intent.time_in_force.value,
                 None if intent.expires_us is None else intent.expires_us.unix_us, intent.expires_remainder_ns,
                 processed.instant.unix_us, processed.remainder_ns))
+            outcome, override, would, ack, exposure, total, noted = result[5:]
+            db.execute('INSERT INTO order_admissions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+                account, book, client, str(intent.base_units), None if approved is None else str(approved),
+                None if outcome is None else outcome.value,
+                None if decision is None else decision.decision_id,
+                None if decision is None else decision.policy_revision,
+                None if refs is None else refs.strategy_signal_id, None if refs is None else refs.suite_decision_id,
+                None if refs is None else refs.configuration_revision,
+                1 if override else 0, would, None if ceiling is None else str(ceiling),
+                None if reservation is None or reason is not None else reservation[0],
+                None if reservation is None or reason is not None else str(reservation[2]),
+                str(allowance), None if quote_cap_units is None else str(quote_cap_units),
+                None if fee_profile is None else fee_profile.family,
+                None if fee_profile is None else fee_profile.instrument,
+                None if fee_profile is None else fee_profile.version,
+                None if fee_profile is None else fee_profile.rate_source.value,
+                None if trading_state is None else trading_state.value, admission_bound,
+                processed.instant.unix_us, processed.remainder_ns, 1 if ack else 0,
+                None if exposure is None else exposure.result,
+                None if exposure is None else exposure.limit_percent,
+                None if total is None else total.result, None if total is None else total.limit_percent, noted))
             if reason is not None:
                 self._event(db, intent, 1, 'rejected', client, reason, 0, None, None, bound, processed)
             else:
-                self._hold(db, journal, intent, intent.base_units, hold_command, received, processed)
+                effective = intent if approved is None else replace(intent, base_units=approved)
+                self._hold(db, journal, effective, approved if approved is not None else intent.base_units,
+                           hold_command, received, processed)
                 self._event(db, intent, 1, 'accepted', client, None, 0, hold_command, None, bound, processed)
             return self._receipt(db, account, book, client)
+
+    def _admit(self, db, journal, intent, scope, profile, risk, decision, refs, manual_override, would_have,
+               fee_profile, quote_cap_units, trading_state, processed, marks=(), mark_max_age_us=None,
+               ceiling_ack=False):
+        """Pure admission checks in the writer. Returns (reason, approved, ceiling, reservation, allowance,
+        risk outcome, override recorded, would-have, ceiling acknowledgement recorded, per-product exposure
+        check, total exposure check, ceilings exceeded)."""
+        bot = intent.bot_id is not None
+        approved, ceiling, outcome = intent.base_units, None, None
+        legacy = None
+        override, would = False, None
+        ack_recorded, exposure, total, noted = False, None, None, None
+
+        def done(reason, reservation=None, allowance=0):
+            return (reason, approved, ceiling, reservation, allowance, outcome, override, would, ack_recorded,
+                    exposure, total, noted)
+
+        # 1. paused bot: cancel-only.
+        if bot and trading_state is TradingState.PAUSED:
+            return done('bot_paused')
+        # 2. order shape.
+        reason = rejection(intent, self._scales, processed)
+        if reason is not None:
+            return done(reason)
+        market = intent.order_type is OrderType.MARKET
+        # 3. venue rules, from the supplied versioned venue profile (the same profile carries the fee
+        # schedule). Checked on the requested size: venue rules never resize. A manual override does not
+        # bypass them.
+        venue_reason = self._venue_rules(intent, fee_profile, quote_cap_units)
+        if market and intent.side is OrderSide.BUY and quote_cap_units is None:
+            return done('quote_cap_required')
+        if quote_cap_units is not None and not (market and intent.side is OrderSide.BUY):
+            return done('quote_cap_not_applicable')
+        # 3. venue rules and permission; 4. effective permission ceiling (COR-01).
+        status = None
+        if bot:
+            status = profile.check(scope, Action('product', intent.product, intent.action), processed.instant)
+            if status.available:
+                ceiling = status.max_units
+        # Decide the approved size from the risk stage before any reservation. A pure risk callable may
+        # return a typed RiskDecision; it runs here, inside the writer, on the re-read holdings.
+        if decision is None and callable(risk):
+            asset = intent.quote if intent.side is OrderSide.BUY else intent.base
+            verdict = risk(intent, self._holding(journal, asset) if asset in journal.scales else None,
+                           processed.instant)
+            if isinstance(verdict, RiskDecision):
+                decision = verdict
+                outcome = decision.outcome
+            elif verdict is None or isinstance(verdict, str):
+                legacy = verdict
+            else:
+                return done('invalid_risk_decision')
+        else:
+            legacy = None
+        if decision is not None:
+            outcome = decision.outcome
+        if bot or decision is not None or manual_override or risk is not None:
+            if bot and refs is None or bot and (refs.risk_decision_id is None or refs.strategy_signal_id is None
+                                                or refs.configuration_revision is None):
+                missing_refs = True
+            else:
+                missing_refs = False
+        else:
+            missing_refs = False
+        if decision is None and not manual_override and not (not bot and callable(risk)):
+            risk_reason = 'risk_decision_required'
+        elif decision is None and manual_override:
+            if bot:
+                return done('override_not_manual')
+            override, would = True, would_have or NOT_EVALUATED
+            risk_reason = None
+        elif decision is None:
+            risk_reason = None  # manual order judged by the legacy hook below
+        elif decision.outcome is RiskOutcome.REJECT:
+            risk_reason = 'risk_rejected' if decision.reason is None else 'risk_rejected:' + decision.reason
+        elif decision.outcome is RiskOutcome.NEEDS_INPUT:
+            risk_reason = 'risk_needs_input' if decision.reason is None else 'risk_needs_input:' + decision.reason
+        elif decision.outcome is RiskOutcome.RESIZE:
+            if decision.approved_base_units >= intent.base_units:
+                risk_reason = 'invalid_resize'
+            else:
+                approved = decision.approved_base_units
+                risk_reason = None
+        else:
+            if decision.approved_base_units not in (None, intent.base_units):
+                risk_reason = 'invalid_approval'
+            else:
+                risk_reason = None
+        if decision is not None and refs is not None and refs.risk_decision_id not in (None, decision.decision_id):
+            risk_reason = risk_reason or 'risk_reference_mismatch'
+        if missing_refs:
+            risk_reason = risk_reason or 'decision_references_required'
+        if venue_reason is not None:
+            return done(venue_reason)
+        if status is not None and not status.available:
+            return done(status.reason)
+        if ceiling is not None and approved > ceiling:
+            return done('unit_limit')
+        if ceiling is not None and intent.base_units > ceiling:
+            return done('unit_limit')
+        # 4b. per-product exposure ceiling against total equity, on the post-fill position (COR-01 slot).
+        exposure = self._exposure(db, journal, intent, approved, marks, mark_max_age_us, processed)
+        exposure_reason = None
+        if exposure.result != 'within':
+            if bot:
+                exposure_reason = 'exposure_limit' if exposure.result == 'exceeded' else \
+                    'exposure_' + exposure.mark_problem
+            elif not ceiling_ack:
+                exposure_reason = 'exposure_ack_required'
+            else:
+                # Manual acknowledgement is recorded on the noisy override record.
+                ack_recorded, override = True, True
+                if would is None:
+                    would = outcome.value if outcome is not None else NOT_EVALUATED
+        if exposure_reason is not None:
+            noted = 'product'
+            return done(exposure_reason)
+        # 4c. account-wide total (gross) exposure cap across all products, right after the per-product check.
+        total = self._total_exposure(db, journal, intent, approved, marks, mark_max_age_us, processed)
+        total_reason = None
+        if total.result != 'within':
+            if bot:
+                total_reason = 'total_exposure_limit' if total.result == 'exceeded' else \
+                    'total_exposure_' + total.mark_problem
+            elif not ceiling_ack:
+                total_reason = 'total_exposure_ack_required'
+            elif not ack_recorded:
+                # One acknowledgement covers both ceilings; recorded on the noisy override record.
+                ack_recorded, override = True, True
+                if would is None:
+                    would = outcome.value if outcome is not None else NOT_EVALUATED
+        flagged = (['product'] if exposure.result != 'within' else []) + \
+            (['total'] if total.result != 'within' else [])
+        noted = ','.join(flagged) or None
+        if total_reason is not None:
+            return done(total_reason)
+        if risk_reason is not None:
+            return done(risk_reason)
+        # 6. reservation.
+        effective = intent if approved == intent.base_units else replace(intent, base_units=approved)
+        allowance = 0
+        if market and intent.side is OrderSide.BUY:
+            reservation = (intent.quote, intent.quote_places, quote_cap_units)
+        elif intent.side is OrderSide.BUY or market:
+            if fee_profile is None:
+                return done('fee_profile_required')
+            if (fee_profile.base, fee_profile.quote) != (intent.base, intent.quote):
+                return done('fee_profile_mismatch')
+            if intent.side is OrderSide.BUY:
+                principal = math.ceil(approved * intent.ratio())
+                fee = fee_estimate(fee_profile, Fraction(principal, 10**intent.quote_places), 'taker')
+                if fee.amount is None:
+                    return done('fee_' + fee.reason)
+                if fee.currency is None:
+                    return done('fee_currency_unknown')
+                if fee.currency == intent.quote:
+                    allowance = math.ceil(fee.amount * 10**intent.quote_places)
+                elif fee.currency != intent.base:
+                    return done('fee_currency_unsupported')
+                reservation = (intent.quote, intent.quote_places, principal + allowance)
+            else:
+                reservation = (intent.base, intent.base_places, approved)
+        else:
+            reservation = effective.reserve(approved)
+        # 7. funds and permission availability on the reserved asset.
+        asset, scale, units = reservation
+        if asset not in journal.scales:
+            return done('insufficient_free_units', reservation, allowance)
+        holding = self._holding(journal, asset)
+        if not bot:
+            reason = check_parent_hold(ParentHoldRequest(intent.account_id, intent.book_id, asset, scale, units),
+                                       holding)
+        else:
+            held = check_hold(HoldRequest(intent.account_id, intent.book_id, intent.bot_id, asset, scale, units),
+                              FundingState(intent.account_id, intent.book_id, scope, holding), profile,
+                              Action('product', intent.product, intent.action), processed.instant)
+            reason = None if held.available else held.reason
+        if reason is None and not bot and legacy is not None and decision is None:
+            reason = legacy if legacy else 'risk_denied'
+        return done(reason, reservation, allowance)
+
+    @staticmethod
+    def _venue_rules(intent, venue, quote_cap_units):
+        """Venue rule check: profile present and matching, venue online, increments and minimums.
+        Returns a durable rejection reason or None. Pure; never resizes."""
+        if venue is None:
+            return 'venue_profile_required'
+        if (venue.base, venue.quote) != (intent.base, intent.quote):
+            return 'venue_profile_mismatch'
+        if venue.status != 'online':
+            return 'venue_not_online'
+        size = Fraction(intent.base_units, 10**intent.base_places)
+        # Increment and minimum rules, as the EX-03 model applies them. Since Kryso's 2026-12-14 decision
+        # the minimum notional (below_minimum_quote / below_minimum_cost) is checked here at admission;
+        # the EX-03 fill-time guard stays as defense in depth.
+        if intent.order_type is OrderType.LIMIT:
+            problem = conformance(venue, size, Fraction(intent.limit_price))
+        else:
+            if venue.base_step is None:
+                problem = 'unknown_base_increment'
+            elif size % exact(venue.base_step):
+                problem = 'base_increment'
+            elif venue.minimum_base is not None and size < exact(venue.minimum_base):
+                problem = 'below_minimum_base'
+            else:
+                problem = None
+            if problem is None and intent.side is OrderSide.BUY and quote_cap_units is not None:
+                budget = Fraction(quote_cap_units, 10**intent.quote_places)
+                if venue.quote_step is not None and budget % exact(venue.quote_step):
+                    problem = 'quote_increment'
+                else:
+                    # The all-in cap bounds the order value, so a cap below the minimum is below it.
+                    for minimum, label in ((venue.minimum_quote, 'below_minimum_quote'),
+                                           (venue.minimum_cost, 'below_minimum_cost')):
+                        if minimum is not None and budget < exact(minimum):
+                            problem = label
+                            break
+        return None if problem is None else 'venue_' + problem
+
+    # ---- per-product exposure ceiling -------------------------------------------------------
+    def set_exposure_ceiling(self, account_id, product, percent, *, source) -> ExposureCeilingChange:
+        """Set the per-product exposure ceiling (percent of total equity) for one account, at any time.
+        Appends one change-log row with the old value, new value, source and TIME-05 time."""
+        check_product(product)
+        exposure_percent(percent)
+        if type(source) is not str or not source.strip() or source != source.strip():
+            raise ValueError('invalid ceiling change source')
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM openings WHERE account=?', (account_id,)).fetchone():
+                raise ValueError('unknown_account')
+            old = self._exposure_limit(db, account_id, product)
+            revision = db.execute('SELECT count(*) FROM exposure_ceilings WHERE account=? AND product=?',
+                                  (account_id, product)).fetchone()[0] + 1
+            now = self._clock.wall()
+            db.execute('INSERT INTO exposure_ceilings VALUES (?,?,?,?,?,?,?,?)',
+                       (account_id, product, revision, old, percent, source, now.instant.unix_us, now.remainder_ns))
+        return ExposureCeilingChange(account_id, product, old, percent, source, now.instant, now.remainder_ns)
+
+    def exposure_ceiling(self, account_id, product) -> str:
+        """The configured ceiling percent for one account/product, or the '25' default when unset."""
+        check_product(product)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._exposure_limit(db, account_id, product)
+
+    def exposure_ceiling_changes(self, account_id, product=None) -> tuple:
+        """The append-only ceiling change log of one account, oldest first."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            rows = db.execute('SELECT account,product,old_percent,new_percent,source,recorded_us,recorded_ns '
+                              'FROM exposure_ceilings WHERE account=? AND (? IS NULL OR product=?) '
+                              'ORDER BY recorded_us, recorded_ns, rowid', (account_id, product, product)).fetchall()
+        return tuple(ExposureCeilingChange(a, p, o, n, s, Instant(us), ns) for a, p, o, n, s, us, ns in rows)
+
+    @staticmethod
+    def _exposure_limit(db, account, product) -> str:
+        row = db.execute('SELECT new_percent FROM exposure_ceilings WHERE account=? AND product=? '
+                         'ORDER BY revision DESC LIMIT 1', (account, product)).fetchone()
+        return DEFAULT_EXPOSURE_PERCENT if row is None else row[0]
+
+    # ---- account-wide total exposure cap ----------------------------------------------------
+    def set_total_exposure_ceiling(self, account_id, percent, *, source) -> ExposureCeilingChange:
+        """Set the account-wide total (gross) exposure cap (percent of total equity), at any time. Appends
+        one row to the same append-only exposure_ceilings log under the reserved product key '*'."""
+        exposure_percent(percent)
+        if type(source) is not str or not source.strip() or source != source.strip():
+            raise ValueError('invalid ceiling change source')
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM openings WHERE account=?', (account_id,)).fetchone():
+                raise ValueError('unknown_account')
+            old = self._total_exposure_limit(db, account_id)
+            revision = db.execute('SELECT count(*) FROM exposure_ceilings WHERE account=? AND product=?',
+                                  (account_id, TOTAL_KEY)).fetchone()[0] + 1
+            now = self._clock.wall()
+            db.execute('INSERT INTO exposure_ceilings VALUES (?,?,?,?,?,?,?,?)',
+                       (account_id, TOTAL_KEY, revision, old, percent, source, now.instant.unix_us, now.remainder_ns))
+        return ExposureCeilingChange(account_id, TOTAL_KEY, old, percent, source, now.instant, now.remainder_ns)
+
+    def total_exposure_ceiling(self, account_id) -> str:
+        """The configured total exposure cap percent for one account, or the '75' default when unset."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._total_exposure_limit(db, account_id)
+
+    def total_exposure_ceiling_changes(self, account_id) -> tuple:
+        """The append-only total cap change log of one account, oldest first."""
+        return self.exposure_ceiling_changes(account_id, TOTAL_KEY)
+
+    def _exposure(self, db, journal, intent, approved, marks, max_age_us, processed) -> ExposureCheck:
+        """Pure exposure check on the re-read book. Total equity is the quote cash plus every other held
+        asset marked to market in the order's quote. The post-fill position is the book's whole holding of
+        the product's base asset (all owners), plus the remaining unfilled base size of the book's open or
+        partially filled buy orders for the product, plus this order's approved size for a buy, valued at
+        the mark. Sells never increase exposure."""
+        limit = self._exposure_limit(db, intent.account_id, intent.product)
+        quote = intent.quote
+        totals = {}
+        for (ledger, asset), rows in journal.lots.items():
+            totals[asset] = totals.get(asset, 0) + sum(lot.units for lot in rows)
+        prices = {(m.base, m.quote): m for m in marks}
+        now = processed.instant.unix_us
+
+        def mark_problem(asset):
+            mark = prices.get((asset, quote))
+            if mark is None:
+                return 'mark_missing'
+            if mark.observed.unix_us > now:
+                return 'mark_future'
+            if max_age_us is None or now - mark.observed.unix_us > max_age_us:
+                return 'mark_stale'
+            return None
+
+        def value(asset, units):
+            return Fraction(units) * prices[(asset, quote)].price * 10**intent.quote_places / 10**scales[asset]
+
+        scales = dict(journal.scales)
+        scales.setdefault(intent.base, intent.base_places)
+        scales.setdefault(quote, intent.quote_places)
+        for (ledger, asset), rows in journal.lots.items():
+            if rows:
+                scales[asset] = rows[0].decimal_places
+        equity = Fraction(totals.get(quote, 0))
+        for asset, units in sorted(totals.items()):
+            if asset == quote or units == 0:
+                continue
+            problem = mark_problem(asset)
+            if problem is not None or asset not in scales:
+                return ExposureCheck('unknown', limit, None, None, problem or 'mark_missing')
+            equity += value(asset, units)
+        held = totals.get(intent.base, 0)
+        if intent.side is OrderSide.SELL:
+            return ExposureCheck('within', limit, equity, None)
+        post = held + self._resting_buys(db, intent) + approved
+        if post == 0:
+            return ExposureCheck('within', limit, equity, Fraction(0))
+        problem = mark_problem(intent.base)
+        if problem is not None:
+            return ExposureCheck('unknown', limit, equity, None, problem)
+        post_value = value(intent.base, post)
+        exceeded = equity <= 0 or post_value * 100 > exposure_percent(limit) * equity
+        return ExposureCheck('exceeded' if exceeded else 'within', limit, equity, post_value)
+
+    @staticmethod
+    def _resting_buys(db, intent) -> int:
+        """Remaining unfilled base units of the book's buy orders for this product whose latest event is
+        accepted or a partial fill. Rejected, cancelled, expired and fully filled orders do not count;
+        open sells are ignored. orders.units is the approved size."""
+        rows = db.execute(
+            "SELECT o.units, e.kind, e.filled FROM orders o JOIN order_events e ON e.account=o.account "
+            "AND e.client=o.client AND e.revision=(SELECT max(revision) FROM order_events x "
+            "WHERE x.account=o.account AND x.client=o.client) "
+            "WHERE o.account=? AND o.book=? AND o.side='buy' AND o.base=? AND o.quote=?",
+            (intent.account_id, intent.book_id, intent.base, intent.quote)).fetchall()
+        return sum(max(int(units) - int(filled), 0) for units, kind, filled in rows
+                   if kind in ('accepted', 'filled'))
+
+    @staticmethod
+    def _total_exposure_limit(db, account) -> str:
+        row = db.execute('SELECT new_percent FROM exposure_ceilings WHERE account=? AND product=? '
+                         'ORDER BY revision DESC LIMIT 1', (account, TOTAL_KEY)).fetchone()
+        return DEFAULT_TOTAL_EXPOSURE_PERCENT if row is None else row[0]
+
+    def _total_exposure(self, db, journal, intent, approved, marks, max_age_us, processed) -> ExposureCheck:
+        """Pure account-wide total (gross) exposure check on the re-read book, valued in the order's quote.
+        Total equity is the quote cash plus every other held asset marked to market. Post-fill total
+        exposure is, over every non-quote asset, the book's holding plus the unfilled remainder of the
+        book's resting buy orders for that asset (any quote currency), each valued at its mark, plus this
+        order's approved size for a buy. Sells never increase it and are recorded as within."""
+        limit = self._total_exposure_limit(db, intent.account_id)
+        quote = intent.quote
+        totals = {}
+        for (ledger, asset), rows in journal.lots.items():
+            totals[asset] = totals.get(asset, 0) + sum(lot.units for lot in rows)
+        prices = {(m.base, m.quote): m for m in marks}
+        now = processed.instant.unix_us
+
+        def mark_problem(asset):
+            mark = prices.get((asset, quote))
+            if mark is None:
+                return 'mark_missing'
+            if mark.observed.unix_us > now:
+                return 'mark_future'
+            if max_age_us is None or now - mark.observed.unix_us > max_age_us:
+                return 'mark_stale'
+            return None
+
+        scales = dict(journal.scales)
+        scales.setdefault(intent.base, intent.base_places)
+        scales.setdefault(quote, intent.quote_places)
+        for (ledger, asset), rows in journal.lots.items():
+            if rows:
+                scales[asset] = rows[0].decimal_places
+        resting = self._resting_buys_by_asset(db, intent)
+        for a, (u, p) in resting.items():
+            scales.setdefault(a, p)
+        resting = {a: u for a, (u, p) in resting.items()}
+
+        def value(asset, units):
+            return Fraction(units) * prices[(asset, quote)].price * 10**intent.quote_places / 10**scales[asset]
+
+        equity = Fraction(totals.get(quote, 0))
+        for asset, units in sorted(totals.items()):
+            if asset == quote or units == 0:
+                continue
+            problem = mark_problem(asset)
+            if problem is not None or asset not in scales:
+                return ExposureCheck('unknown', limit, None, None, problem or 'mark_missing')
+            equity += value(asset, units)
+        if intent.side is OrderSide.SELL:
+            return ExposureCheck('within', limit, equity, None)
+        gross = Fraction(0)
+        assets = {a for a, u in totals.items() if u != 0} | {a for a, u in resting.items() if u != 0} | {intent.base}
+        for asset in sorted(assets - {quote}):
+            units = totals.get(asset, 0) + resting.get(asset, 0) + (approved if asset == intent.base else 0)
+            if units == 0:
+                continue
+            problem = mark_problem(asset)
+            if problem is not None or asset not in scales:
+                return ExposureCheck('unknown', limit, equity, None, problem or 'mark_missing')
+            gross += value(asset, units)
+        exceeded = equity <= 0 or gross * 100 > exposure_percent(limit) * equity
+        return ExposureCheck('exceeded' if exceeded else 'within', limit, equity, gross)
+
+    @staticmethod
+    def _resting_buys_by_asset(db, intent) -> dict:
+        """{base asset: (remaining unfilled base units, base decimal places)} of the book's buy orders in
+        any product whose latest event is accepted or a partial fill. Same open-order rule as
+        _resting_buys; sells are ignored."""
+        rows = db.execute(
+            "SELECT o.base, o.base_scale, o.units, e.kind, e.filled FROM orders o JOIN order_events e "
+            "ON e.account=o.account AND e.client=o.client AND e.revision=(SELECT max(revision) FROM order_events x "
+            "WHERE x.account=o.account AND x.client=o.client) "
+            "WHERE o.account=? AND o.book=? AND o.side='buy'",
+            (intent.account_id, intent.book_id)).fetchall()
+        out = {}
+        for base, places, units, kind, filled in rows:
+            if kind in ('accepted', 'filled'):
+                have, _ = out.get(base, (0, places))
+                out[base] = (have + max(int(units) - int(filled), 0), places)
+        return out
+
+    def admission(self, account_id, book_id, client_order_id) -> AdmissionRecord:
+        """The durable admission record of one order; legacy=True for orders recorded before schema v12."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            self._order_row(db, account_id, book_id, client_order_id)
+            r = db.execute('SELECT requested,approved,risk_outcome,risk_decision,risk_policy,strategy_signal,'
+                           'suite_decision,config_revision,manual_override,would_have,ceiling,reserved_asset,reserved,'
+                           'fee_allowance,quote_cap,fee_family,fee_instrument,fee_version,fee_rate_source,trading_state,'
+                           'ceiling_ack,exposure_result,exposure_limit,'
+                           'total_exposure_result,total_exposure_limit,ceilings_exceeded '
+                           'FROM order_admissions WHERE account=? AND client=?',
+                           (account_id, client_order_id)).fetchone()
+        if r is None:
+            return AdmissionRecord(account_id, book_id, client_order_id, 0, None, None, None, None, None, None, None,
+                                   False, None, None, None, None, 0, None, None, None, None, legacy=True)
+        n = lambda v: None if v is None else int(v)
+        fee = None if r[15] is None else (r[15], r[16], r[17])
+        return AdmissionRecord(account_id, book_id, client_order_id, int(r[0]), n(r[1]), r[2], r[3], r[4], r[5], r[6],
+                               r[7], bool(r[8]), r[9], n(r[10]), r[11], n(r[12]), int(r[13]), n(r[14]), fee, r[18],
+                               r[19], ceiling_ack=bool(r[20]), exposure_result=r[21], exposure_limit_percent=r[22],
+                               total_exposure_result=r[23], total_exposure_limit_percent=r[24],
+                               ceilings_exceeded=r[25])
 
     # ---- fill --------------------------------------------------------------------------------
     def fill_order(self, account_id, book_id, client_order_id, fill, *, command_id):
@@ -216,7 +781,7 @@ class OrderEngine:
         release_command, hold_command = command + '#release', command + '#hold'
         journal = self._order_journal(db, account_id, book_id, (command, release_command, hold_command))
         row = self._order_row(db, account_id, book_id, client_order_id)
-        intent, latest = self._intent(row), self._latest(db, account_id, client_order_id)
+        intent, latest = self._effective(db, self._intent(row)), self._latest(db, account_id, client_order_id)
         current = self._receipt(db, account_id, book_id, client_order_id)
         if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
             raise ValueError('order_terminal')
@@ -229,6 +794,18 @@ class OrderEngine:
             raise ValueError('overfill')
         if fill_violation(intent, fill.base_units, fill.quote_units):
             raise ValueError('limit_violated')
+        cap = db.execute('SELECT quote_cap FROM order_admissions WHERE account=? AND client=?',
+                         (account_id, client_order_id)).fetchone()
+        if cap is not None and cap[0] is not None:
+            spent = db.execute("SELECT t.quote_units, t.fee_units, t.fee_asset FROM order_events e JOIN trades t "
+                               "ON t.account=e.account AND t.execution=e.execution WHERE e.account=? AND e.client=? "
+                               "AND e.kind='filled'", (account_id, client_order_id)).fetchall()
+            used = sum(int(q) + (int(f) if f is not None and a == intent.quote else 0) for q, f, a in spent)
+            fee = fill.fee_units if fill.fee_units is not None and fill.fee_asset == intent.quote else 0
+            if fill.fee_units is None:
+                raise ValueError('fee_unknown')
+            if used + fill.quote_units + fee > int(cap[0]):
+                raise ValueError('quote_cap_exceeded')
         if fill.execution_id in journal.executions or db.execute(
                 'SELECT 1 FROM trades WHERE account=? AND execution=?', (account_id, fill.execution_id)).fetchone():
             raise ValueError('execution ID conflict')
@@ -261,7 +838,7 @@ class OrderEngine:
             raise ValueError('invalid close')
         release_command = command + '#release'
         journal = self._order_journal(db, account_id, book_id, (command, release_command))
-        intent = self._intent(self._order_row(db, account_id, book_id, client_order_id))
+        intent = self._effective(db, self._intent(self._order_row(db, account_id, book_id, client_order_id)))
         current = self._receipt(db, account_id, book_id, client_order_id)
         if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
             raise ValueError('order_terminal')
@@ -290,7 +867,7 @@ class OrderEngine:
             release_command = command + '#release'
             journal = self._order_journal(db, account_id, book_id, (command, release_command))
             row = self._order_row(db, account_id, book_id, client_order_id)
-            intent = self._intent(row)
+            intent = self._effective(db, self._intent(row))
             if initiator is not Initiator.MANUAL_USER and (intent.bot_id is None or bot_id != intent.bot_id):
                 raise ValueError('scope_mismatch')
             current = self._receipt(db, account_id, book_id, client_order_id)
@@ -341,7 +918,7 @@ class OrderEngine:
                 current = self._receipt(db, account_id, book_id, client)
                 if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
                     continue
-                intent = self._intent(self._order_row(db, account_id, book_id, client))
+                intent = self._effective(db, self._intent(self._order_row(db, account_id, book_id, client)))
                 event_command, release_command = prefix + client, prefix + client + '#release'
                 for used in (event_command, release_command):
                     funding.reject_existing(db, account_id, used)

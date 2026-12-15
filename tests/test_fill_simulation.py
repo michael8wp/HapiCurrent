@@ -23,7 +23,7 @@ from backend.manual_funding import FundingRequest, Initiator
 from backend.market_evidence import (COINBASE_US_INTRO, COINBASE_US_INTRO_SOURCE, DepthLevel, DepthSnapshot, FeeTier,
                                      RateQuality, RateSource, TradePrint, VenueProfile)
 from backend.orders import OrderIntent, OrderSide, OrderState, OrderType, TimeInForce, TradingMode
-from backend.performance import CostMethod
+from backend.performance import CostMethod, Mark
 from backend.sqlite_books import SQLiteBooks
 from backend.time_us import Instant
 from contracts import OpenPaperBook
@@ -423,6 +423,7 @@ class FillStoreTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.clock = ManualClock(WallSample(Instant(T0 - 100_000), 0))
         self.store = self.connect()
+        self.wide = set()
         self.store.open(OpenPaperBook.model_validate(dict(
             account_id='parent', book_id='main', command_id='open-main',
             opening_balances=[dict(asset='USD', amount='1000.00', decimal_places=2)])))
@@ -440,7 +441,21 @@ class FillStoreTests(unittest.TestCase):
     def submit(self, client, units=BTC, price='101', tif=GTC, expires=None):
         intent = OrderIntent('parent', 'main', client, 'bot', BOT, 'BTC', 8, 'USD', 2, OrderSide.BUY, units, LIMIT,
                              price, tif, None if expires is None else Instant(expires), TradingMode.PAPER)
-        return self.store.submit_order(intent, scope=self.scope, profile=self.profile)
+        from backend.admission import DecisionRefs, RiskDecision, RiskOutcome
+        zero = profile(tiers=(FeeTier('zero', '0', '0', '0'),), tier='zero', rate_source=RateSource.SIMULATED)
+        return self.store.submit_order(intent, scope=self.scope, profile=self.profile,
+                                       decision=RiskDecision('rd-' + client, RiskOutcome.APPROVE),
+                                       refs=DecisionRefs('sig-' + client, None, 'rd-' + client, 'cfg-1'),
+                                       fee_profile=zero,
+                                       marks=(Mark.parse('BTC', 'USD', '101', Instant(1000)),),
+                                       mark_max_age_us=10**12, **self.widen())
+
+    def widen(self):
+        # Not about exposure: lift the 25% default to 100% for this account.
+        if 'parent' not in self.wide:
+            self.store.set_exposure_ceiling('parent', 'BTC-USD', '100', source='test-setup')
+            self.wide.add('parent')
+        return {}
 
     def context(self, client, view=None, store=None, **kw):
         store = store or self.store
@@ -528,10 +543,12 @@ class FillStoreTests(unittest.TestCase):
         self.assertEqual(self.store.order('parent', 'main', 'd1').state, OrderState.OPEN)
 
     def test_rejected_expired_held_and_unattributed_outcomes(self):
-        self.submit('small', BTC // 200, '101')
-        r = self.apply(MODEL.evaluate(self.context('small')), 'sx')
-        self.assertEqual((r.order.state, r.order.reason, r.order.reserved_units), (OrderState.CANCELLED,
-                                                                                    'below_minimum_quote', 0))
+        # Minimum notional moved to admission (Kryso 2026-12-14): rejected before any hold.
+        small = self.submit('small', BTC // 200, '101')
+        self.assertEqual((small.state, small.reason, small.reserved_units),
+                         (OrderState.REJECTED, 'venue_below_minimum_quote', 0))
+        with self.assertRaisesRegex(ValueError, 'order_terminal'):
+            self.apply(MODEL.evaluate(self.context('small')), 'sx')
         self.submit('g', BTC, '99', GTD, T0 + 500_000)
         self.apply(MODEL.evaluate(self.context('g')), 'g0')
         e = self.apply(MODEL.evaluate(self.context('g', market(None), now=(T0 + 500_000, 0))), 'g1')
@@ -559,12 +576,12 @@ class FillStoreTests(unittest.TestCase):
         public = profile()
         self.store.record_profile(public, command_id='p1')
         with closing(sqlite3.connect(self.store.path)) as db, db:
-            for table in SIM_TABLES:
+            for table in ('exposure_ceilings', 'order_admissions') + tuple(SIM_TABLES):
                 db.execute(f'DROP TABLE {table}')
             db.execute('PRAGMA user_version=10')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
         self.assertEqual(migrated.profile_at(CB, 'BTC-USD', Instant(10**9), None), public)
         paper = profile(version=2, effective_us=Instant(2000), rate_source=RateSource.SIMULATED, source='paper')
         self.assertEqual(migrated.record_profile(paper, command_id='p2'), paper)
@@ -580,7 +597,7 @@ class FillStoreTests(unittest.TestCase):
                 with self.subTest(sql=sql[:30]), self.assertRaises(sqlite3.DatabaseError):
                     db.execute(sql)
         with closing(sqlite3.connect(self.store.path)) as db:
-            for table in SIM_TABLES:
+            for table in ('exposure_ceilings', 'order_admissions') + tuple(SIM_TABLES):
                 db.execute(f'DROP TABLE {table}')
             db.execute('DROP TRIGGER prevent_UPDATE_market_depth')
             db.execute('PRAGMA user_version=10')

@@ -18,7 +18,7 @@ from backend.sqlite_books import SQLiteBooks
 from backend.time_us import Instant
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'exchanges'
-MARKET_TABLES = ('sim_evaluations', 'sim_liquidity', 'market_depth', 'market_trades', 'market_batches', 'venue_profiles')
+MARKET_TABLES = ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_depth', 'market_trades', 'market_batches', 'venue_profiles')
 SRC = 'https://example.test/evidence'
 
 
@@ -314,7 +314,7 @@ class MarketStoreTests(unittest.TestCase):
             db.execute('PRAGMA user_version=9')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
         self.assertEqual(migrated.record_depth(book(), command_id='d1').revision, 1)
         with closing(sqlite3.connect(self.store.path)) as db:
             for table in MARKET_TABLES:

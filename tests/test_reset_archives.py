@@ -200,14 +200,14 @@ class ResetArchiveTests(unittest.TestCase):
             db.execute('DROP TABLE deletions')
             db.execute('DROP TABLE order_events')
             db.execute('DROP TABLE orders')
-            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in EVENTS:
                 db.execute(f'DROP TRIGGER archived_{table}')
             db.execute('PRAGMA user_version=6')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
         self.assertEqual(migrated.allocation('parent', 'main', 'USD').bot_free_units('bot'), 20000)
         self.assertEqual(self.archive(store=migrated).last_sequence, 2)
         with closing(sqlite3.connect(self.store.path)) as db:
@@ -216,7 +216,7 @@ class ResetArchiveTests(unittest.TestCase):
             db.execute('DROP TABLE deletions')
             db.execute('DROP TABLE order_events')
             db.execute('DROP TABLE orders')
-            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in EVENTS:
                 db.execute(f'DROP TRIGGER archived_{table}')
@@ -342,7 +342,7 @@ class ResetArchiveTests(unittest.TestCase):
         """Every row of one book straight from SQLite, integers as decimal strings."""
         stream = self.original.event.stream_id
         queries = {name: (f'SELECT * FROM {name} WHERE account=? AND book=? ORDER BY rowid', ('parent', book))
-                   for name in EVENTS + ('openings', 'archives', 'restores', 'orders', 'order_events', 'sim_evaluations')}
+                   for name in EVENTS + ('openings', 'archives', 'restores', 'orders', 'order_events', 'sim_evaluations', 'order_admissions')}
         queries['postings'] = ('SELECT * FROM postings WHERE stream=? ORDER BY idx', (stream,))
         queries['cost_policies'] = ('SELECT * FROM cost_policies ORDER BY revision', ())
         result = {}
@@ -457,7 +457,7 @@ class ResetArchiveTests(unittest.TestCase):
     def downgrade_to_v7(self, db):
         db.execute('DROP TABLE order_events')
         db.execute('DROP TABLE orders')
-        for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+        for market in ('exposure_ceilings', 'order_admissions', 'sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
             db.execute(f'DROP TABLE IF EXISTS {market}')
         for trigger in ('archive_open_orders', 'order_hold_holds', 'order_hold_parent_events'):
             db.execute(f'DROP TRIGGER {trigger}')
@@ -487,7 +487,7 @@ class ResetArchiveTests(unittest.TestCase):
             db.commit()
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
             self.assertEqual(db.execute('SELECT export_sha256 FROM deletions').fetchone(), (None,))
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO deletions VALUES ('parent','x','c','s','a',1,0,'[]',0,0,NULL)")
