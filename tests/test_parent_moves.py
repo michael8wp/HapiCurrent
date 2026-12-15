@@ -236,7 +236,7 @@ class ParentMoveTests(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS deletions')
             db.execute('DROP TABLE IF EXISTS order_events')
             db.execute('DROP TABLE IF EXISTS orders')
-            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in ('funding', 'holds', 'parent_events', 'trades'):
                 db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')
@@ -249,7 +249,7 @@ class ParentMoveTests(unittest.TestCase):
             db.execute('PRAGMA user_version=4')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (10,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
         self.assertEqual(self.state(migrated).bots, (BotShare('bot', 40, 10), BotShare('other', 20, 0)))
         self.assertEqual(self.parent_hold(store=migrated).event.sequence, 5)
         self.assertEqual(self.give_back(store=migrated).event.sequence, 6)
@@ -261,7 +261,7 @@ class ParentMoveTests(unittest.TestCase):
             db.execute('DROP TABLE IF EXISTS deletions')
             db.execute('DROP TABLE IF EXISTS order_events')
             db.execute('DROP TABLE IF EXISTS orders')
-            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             for table in ('funding', 'holds', 'parent_events', 'trades'):
                 db.execute(f'DROP TRIGGER IF EXISTS archived_{table}')

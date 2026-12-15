@@ -361,6 +361,7 @@ class RateQuality(str, Enum):
 class RateSource(str, Enum):
     ACCOUNT = "account"
     PUBLIC_SCHEDULE = "public_schedule"
+    SIMULATED = "simulated"  # user-configured paper fee schedule (D4); always an estimate
     NONE = "none"
 
 
@@ -377,6 +378,13 @@ class FeeTier:
         for rate in (self.maker_rate, self.taker_rate):
             if exact(rate, nonnegative=True) >= 1:
                 raise ValueError("fee rate must be below 1")
+
+
+# Coinbase Advanced (US) entry-level spot tier, published 2026-09-16. A public schedule: an estimate,
+# never an account rate. Higher volume tiers were not recorded here.
+COINBASE_US_INTRO = FeeTier("intro", "0", "0.005", "0.009")
+COINBASE_US_INTRO_SOURCE = (
+    "https://www.coinbase.com/blog/were-lowering-fees-for-many-active-traders-on-coinbase-advanced", "2026-09-16")
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,9 +437,10 @@ class VenueProfile:
             raise ValueError("unknown fee tier")
         if not isinstance(self.rate_quality, RateQuality) or not isinstance(self.rate_source, RateSource):
             raise TypeError("expected RateQuality and RateSource")
-        allowed = {RateQuality.EXACT: RateSource.ACCOUNT, RateQuality.ESTIMATE: RateSource.PUBLIC_SCHEDULE,
-                   RateQuality.UNAVAILABLE: RateSource.NONE}
-        if allowed[self.rate_quality] is not self.rate_source:
+        allowed = {RateQuality.EXACT: (RateSource.ACCOUNT,),
+                   RateQuality.ESTIMATE: (RateSource.PUBLIC_SCHEDULE, RateSource.SIMULATED),
+                   RateQuality.UNAVAILABLE: (RateSource.NONE,)}
+        if self.rate_source not in allowed[self.rate_quality]:
             raise ValueError("only account evidence is exact; public schedules are estimates")
         if (self.rate_quality is RateQuality.UNAVAILABLE) != (not self.tiers) or (
                 self.rate_quality is RateQuality.UNAVAILABLE and self.tier is not None):

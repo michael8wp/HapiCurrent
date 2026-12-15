@@ -209,46 +209,66 @@ class OrderEngine:
                 if previous[:3] != (client_order_id, 'filled', bound):
                     raise ValueError('command ID conflict')
                 return self._receipt(db, account_id, book_id, client_order_id, previous[3])
-            release_command, hold_command = command + '#release', command + '#hold'
-            journal = self._order_journal(db, account_id, book_id, (command, release_command, hold_command))
-            row = self._order_row(db, account_id, book_id, client_order_id)
-            intent, latest = self._intent(row), self._latest(db, account_id, client_order_id)
-            current = self._receipt(db, account_id, book_id, client_order_id)
-            if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
-                raise ValueError('order_terminal')
-            # TIME-05: only a provably earlier fill is refused; unknown (None) precision is never read as 0 ns.
-            if provably_before(fill.executed_us.unix_us, fill.executed_remainder_ns, row[17], row[18]):
-                raise ValueError('fill_before_order')
-            if expired_at(intent, fill.executed_us.unix_us, fill.executed_remainder_ns):
-                raise ValueError('order_expired')
-            if fill.base_units > current.remaining_units:
-                raise ValueError('overfill')
-            if fill_violation(intent, fill.base_units, fill.quote_units):
-                raise ValueError('limit_violated')
-            if fill.execution_id in journal.executions or db.execute(
-                    'SELECT 1 FROM trades WHERE account=? AND execution=?', (account_id, fill.execution_id)).fetchone():
-                raise ValueError('execution ID conflict')
-            if journal.method is None:
-                raise ValueError('cost_policy_required')
-            if fill.fee_asset is not None and fill.fee_asset not in (intent.base, intent.quote):
-                raise ValueError('unsupported_fee_asset')
-            trade = TradeFill(account_id, book_id, intent.bot_id, fill.execution_id, intent.side.value,
-                              intent.base, intent.base_places, fill.base_units, intent.quote, intent.quote_places,
-                              fill.quote_units, fill.fee_units, fill.fee_asset, fill.executed_us,
-                              fill.executed_remainder_ns)
-            filled = current.filled_units + fill.base_units
-            remaining = intent.base_units - filled
-            processed = self._clock.wall()
-            self._event(db, intent, latest[1] + 1, 'filled', command, None, filled,
-                        hold_command if remaining else None, fill.execution_id, bound, processed)
-            self._release(db, journal, intent, latest[6], release_command, received, processed)
-            asset, units = funding.trade_need(trade)
-            if units > funding.free_units(journal, intent.bot_id, asset):
-                raise ValueError('insufficient_free_units')
-            funding.append_trade(db, journal, command, trade, received, processed)
-            if remaining:
-                self._hold(db, journal, intent, remaining, hold_command, received, processed)
-            return self._receipt(db, account_id, book_id, client_order_id)
+            return self._fill_in(db, account_id, book_id, client_order_id, fill, command, bound, received)
+
+    def _fill_in(self, db, account_id, book_id, client_order_id, fill, command, bound, received):
+        """fill_order's checks and writes inside the caller's BEGIN IMMEDIATE (also used by EX-03 wiring)."""
+        release_command, hold_command = command + '#release', command + '#hold'
+        journal = self._order_journal(db, account_id, book_id, (command, release_command, hold_command))
+        row = self._order_row(db, account_id, book_id, client_order_id)
+        intent, latest = self._intent(row), self._latest(db, account_id, client_order_id)
+        current = self._receipt(db, account_id, book_id, client_order_id)
+        if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+            raise ValueError('order_terminal')
+        # TIME-05: only a provably earlier fill is refused; unknown (None) precision is never read as 0 ns.
+        if provably_before(fill.executed_us.unix_us, fill.executed_remainder_ns, row[17], row[18]):
+            raise ValueError('fill_before_order')
+        if expired_at(intent, fill.executed_us.unix_us, fill.executed_remainder_ns):
+            raise ValueError('order_expired')
+        if fill.base_units > current.remaining_units:
+            raise ValueError('overfill')
+        if fill_violation(intent, fill.base_units, fill.quote_units):
+            raise ValueError('limit_violated')
+        if fill.execution_id in journal.executions or db.execute(
+                'SELECT 1 FROM trades WHERE account=? AND execution=?', (account_id, fill.execution_id)).fetchone():
+            raise ValueError('execution ID conflict')
+        if journal.method is None:
+            raise ValueError('cost_policy_required')
+        if fill.fee_asset is not None and fill.fee_asset not in (intent.base, intent.quote):
+            raise ValueError('unsupported_fee_asset')
+        trade = TradeFill(account_id, book_id, intent.bot_id, fill.execution_id, intent.side.value,
+                          intent.base, intent.base_places, fill.base_units, intent.quote, intent.quote_places,
+                          fill.quote_units, fill.fee_units, fill.fee_asset, fill.executed_us,
+                          fill.executed_remainder_ns)
+        filled = current.filled_units + fill.base_units
+        remaining = intent.base_units - filled
+        processed = self._clock.wall()
+        self._event(db, intent, latest[1] + 1, 'filled', command, None, filled,
+                    hold_command if remaining else None, fill.execution_id, bound, processed)
+        self._release(db, journal, intent, latest[6], release_command, received, processed)
+        asset, units = funding.trade_need(trade)
+        if units > funding.free_units(journal, intent.bot_id, asset):
+            raise ValueError('insufficient_free_units')
+        funding.append_trade(db, journal, command, trade, received, processed)
+        if remaining:
+            self._hold(db, journal, intent, remaining, hold_command, received, processed)
+        return self._receipt(db, account_id, book_id, client_order_id)
+
+    def _close_in(self, db, account_id, book_id, client_order_id, kind, command, reason, bound, received):
+        """Executor-internal cancel or expiry of the remainder (EX-03 simulation outcomes), in the caller's
+        transaction: one order event plus the release of its hold."""
+        if kind not in ('cancelled', 'expired'):
+            raise ValueError('invalid close')
+        release_command = command + '#release'
+        journal = self._order_journal(db, account_id, book_id, (command, release_command))
+        intent = self._intent(self._order_row(db, account_id, book_id, client_order_id))
+        current = self._receipt(db, account_id, book_id, client_order_id)
+        if current.state not in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+            raise ValueError('order_terminal')
+        processed = self._clock.wall()
+        self._event(db, intent, current.revision + 1, kind, command, reason, current.filled_units, None, None,
+                    bound, processed)
+        self._release(db, journal, intent, current.hold_id, release_command, received, processed)
 
     # ---- cancel ------------------------------------------------------------------------------
     def cancel_order(self, account_id, book_id, client_order_id, *, command_id, initiator, bot_id=None):

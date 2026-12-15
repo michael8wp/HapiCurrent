@@ -10,7 +10,8 @@ from backend import funding_journal as funding
 from backend.holds import check_hold, check_parent_hold, check_risk
 from backend.manual_funding import FundingState, Initiator, check_funding, check_return
 from backend import archive_export
-from backend import market_store
+from backend import fill_store, market_store
+from backend.fill_store import FillSimulationStore
 from backend.archives import Archive, Deletion, DeletionWarning, Restoration
 from backend.market_store import MarketEvidenceStore
 from backend.order_engine import OrderEngine
@@ -23,7 +24,7 @@ from backend.time_us import Instant
 from contracts import OpenPaperBook
 
 
-class SQLiteBooks(OrderEngine, MarketEvidenceStore):
+class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
     def __init__(self, data_root: Path, clock: Clock, asset_scales: dict[str, int]):
         self.path = data_root.resolve() / "paper-books.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,7 +33,7 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 10:
+            if version == 11:
                 return
             if version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -63,9 +64,12 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore):
             if version == 8:
                 funding.upgrade_orders(db)
                 version = 9
-            if version != 9:
+            if version == 9:
+                market_store.upgrade(db)
+                version = 10
+            if version != 10:
                 raise ValueError("not an empty or supported paper journal")
-            market_store.upgrade(db)
+            fill_store.upgrade(db)
 
     @staticmethod
     def _create_v1(db):
@@ -627,7 +631,7 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore):
                         account_id, book_id, command_id, stream, warning.archive_command_id, warning.last_sequence,
                         warning.trades, bound, now.instant.unix_us, now.remainder_ns, digest))
                     db.execute('DELETE FROM postings WHERE stream=?', (stream,))
-                    for table in ('order_events', 'orders', 'trades', 'parent_events', 'holds', 'funding', 'restores',
+                    for table in ('sim_evaluations', 'order_events', 'orders', 'trades', 'parent_events', 'holds', 'funding', 'restores',
                                   'archives', 'openings'):
                         db.execute(f'DELETE FROM {table} WHERE account=? AND book=?', (account_id, book_id))
                     return self._deletion(db, account_id, book_id)

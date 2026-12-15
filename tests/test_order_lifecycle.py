@@ -326,19 +326,19 @@ class OrderLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.path)) as db, db:
             for table in ('order_events', 'orders'):
                 db.execute(f'DROP TABLE {table}')
-            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             db.execute('PRAGMA user_version=8')
         migrated = self.connect()
         with closing(sqlite3.connect(migrated.path)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (10,))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (11,))
         self.assertEqual(self.usd(migrated), (80000, 0, 20000, 0))
         self.assertEqual(self.submit(self.intent('o1'), store=migrated).state, OrderState.OPEN)
         self.cancel('o1', 'c1', store=migrated)
         with closing(sqlite3.connect(self.store.path)) as db:
             for table in ('order_events', 'orders'):
                 db.execute(f'DROP TABLE {table}')
-            for market in ('market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
+            for market in ('sim_evaluations', 'sim_liquidity', 'market_trades', 'market_batches', 'market_depth', 'venue_profiles'):
                 db.execute(f'DROP TABLE IF EXISTS {market}')
             db.execute('DROP TRIGGER deletion_export')
             db.execute('PRAGMA user_version=8')
