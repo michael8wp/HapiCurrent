@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 from typing import Literal
+from threading import RLock
 from collections.abc import Mapping
 
 from backend.time_us import Instant
@@ -87,6 +88,7 @@ class PaperProfile:
     def __init__(self, scope, catalog, supported, grants):
         if not isinstance(scope, Scope):
             raise ValueError("invalid scope")
+        self._policy_lock = RLock()
         self._scope = scope
         self.catalog = frozenset(catalog)
         self.supported = frozenset(supported)
@@ -95,54 +97,62 @@ class PaperProfile:
         self._limits: dict[Action, int] = {}
         self._revision = 0
 
+    def stable_policy(self):
+        """Serialize a local write with policy changes until commit or rollback."""
+        return self._policy_lock
+
     def check(self, scope: Scope, action: Action, now: Instant) -> Status:
-        if scope != self._scope:
-            return Status("scope_mismatch")
-        if action not in self.catalog:
-            return Status("venue_unsupported", evidence_state="unsupported", revision=self._revision)
-        if action not in self.supported:
-            return Status("adapter_unsupported", evidence_state="unsupported", revision=self._revision)
-        grant = self._grants.get(action)
-        if grant is None:
-            return Status("unknown", revision=self._revision)
-        status = Status("unknown", observed=grant.observed, expires=grant.expires, revision=self._revision)
-        if now < grant.observed:
-            return status
-        if now >= grant.expires:
-            return replace(status, reason="stale", evidence_state="stale")
-        if isinstance(grant, Unresolved):
-            return replace(status, reason=grant.reason, evidence_state=grant.reason)
-        if not grant.allowed:
-            return replace(status, reason="exchange_restricted", evidence_state="denied")
-        if action in self._disabled:
-            return replace(status, reason="locally_disabled", evidence_state="granted")
-        caps = (grant.max_units, self._limits.get(action))
-        return replace(status, reason="permitted", evidence_state="granted",
-                       max_units=min((v for v in caps if v is not None), default=None))
+        with self._policy_lock:
+            if scope != self._scope:
+                return Status("scope_mismatch")
+            if action not in self.catalog:
+                return Status("venue_unsupported", evidence_state="unsupported", revision=self._revision)
+            if action not in self.supported:
+                return Status("adapter_unsupported", evidence_state="unsupported", revision=self._revision)
+            grant = self._grants.get(action)
+            if grant is None:
+                return Status("unknown", revision=self._revision)
+            status = Status("unknown", observed=grant.observed, expires=grant.expires, revision=self._revision)
+            if now < grant.observed:
+                return status
+            if now >= grant.expires:
+                return replace(status, reason="stale", evidence_state="stale")
+            if isinstance(grant, Unresolved):
+                return replace(status, reason=grant.reason, evidence_state=grant.reason)
+            if not grant.allowed:
+                return replace(status, reason="exchange_restricted", evidence_state="denied")
+            if action in self._disabled:
+                return replace(status, reason="locally_disabled", evidence_state="granted")
+            caps = (grant.max_units, self._limits.get(action))
+            return replace(status, reason="permitted", evidence_state="granted",
+                           max_units=min((v for v in caps if v is not None), default=None))
 
     def set_limit(self, action: Action, units: int | None) -> None:
-        if action not in self.catalog:
-            raise ValueError("unknown action")
-        _limit(units)
-        if units is None:
-            self._limits.pop(action, None)
-        else:
-            self._limits[action] = units
+        with self._policy_lock:
+            if action not in self.catalog:
+                raise ValueError("unknown action")
+            _limit(units)
+            if units is None:
+                self._limits.pop(action, None)
+            else:
+                self._limits[action] = units
 
     def set_disabled(self, action: Action, disabled: bool) -> None:
-        if type(disabled) is not bool or action not in self.catalog:
-            raise ValueError("invalid local restriction")
-        if disabled:
-            self._disabled.add(action)
-        else:
-            self._disabled.discard(action)
+        with self._policy_lock:
+            if type(disabled) is not bool or action not in self.catalog:
+                raise ValueError("invalid local restriction")
+            if disabled:
+                self._disabled.add(action)
+            else:
+                self._disabled.discard(action)
 
     def refresh(self, scope: Scope, revision: int, grants: Mapping[Action, Grant | Unresolved]) -> None:
-        """Replace the complete evidence snapshot; missing grants become unknown."""
-        if scope != self._scope or type(revision) is not int or revision <= self._revision:
-            raise ValueError("wrong scope or obsolete snapshot")
-        self._grants = self._validated(grants)
-        self._revision = revision
+        with self._policy_lock:
+            """Replace the complete evidence snapshot; missing grants become unknown."""
+            if scope != self._scope or type(revision) is not int or revision <= self._revision:
+                raise ValueError("wrong scope or obsolete snapshot")
+            self._grants = self._validated(grants)
+            self._revision = revision
 
     def _validated(self, grants):
         snapshot = dict(grants)
