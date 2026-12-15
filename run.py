@@ -27,7 +27,7 @@ from backend.market_stream import (
 from backend.paper_portfolio import PaperPortfolioState
 from backend.sqlite_books import SQLiteBooks
 from backend.risk import evaluate_risk
-from backend.strategy import STRATEGY_ID, evaluate_xrp_long_breakout
+from backend.strategy import STRATEGY_ID, evaluate_xrp_long_breakout_outcome, stale_timeframes
 from contracts import (
     RiskEvaluationRouteRequest,
     StrategyEvaluationRequest,
@@ -72,7 +72,7 @@ def get_market_candle_fetcher():
 
 
 def get_strategy_evaluator():
-    return evaluate_xrp_long_breakout
+    return evaluate_xrp_long_breakout_outcome
 
 
 def get_risk_evaluator():
@@ -192,13 +192,23 @@ async def strategy_evaluation(
             datetime.fromtimestamp(max(closed_5m), tz=timezone.utc)
             if closed_5m else None
         )
-        if data_as_of and evaluated_timestamp - data_as_of.timestamp() > payload.max_data_age_seconds:
+        # COR-02: each timeframe's latest expected closed candle is checked against the decision time.
+        stale = stale_timeframes(
+            candles_5m=candles_5m, candles_1h=candles_1h, candles_4h=candles_4h,
+            evaluated_at=payload.evaluated_at, max_data_age_seconds=payload.max_data_age_seconds,
+        )
+        if not closed_5m:
+            freshness = "incomplete"
+        elif data_as_of and evaluated_timestamp - data_as_of.timestamp() > payload.max_data_age_seconds:
+            freshness = "stale"
+        elif stale:
             freshness = "stale"
         elif len(closed_5m) < 61 or len(closed_1h) < 25 or len(closed_4h) < 61:
             freshness = "incomplete"
         else:
             freshness = "current"
-        signal = evaluator(
+        outcome = None
+        result = evaluator(
             symbol=symbol,
             candles_5m=candles_5m,
             candles_1h=candles_1h,
@@ -206,6 +216,13 @@ async def strategy_evaluation(
             evaluated_at=payload.evaluated_at,
             max_data_age_seconds=payload.max_data_age_seconds,
         )
+        if isinstance(result, tuple):
+            signal, outcome = result
+        else:
+            signal = result  # an injected signal-only evaluator
+        if freshness in ("stale", "incomplete"):
+            signal = None  # fail closed: never present a signal on stale or incomplete data
+            outcome = freshness
     except RuntimeError as error:
         raise HTTPException(status_code=502, detail={"code": "market_data_unavailable", "message": str(error)}) from error
     except ValueError as error:
@@ -219,6 +236,7 @@ async def strategy_evaluation(
         evaluated_at=payload.evaluated_at,
         data_source="coinbase",
         signal=signal,
+        outcome=outcome,
     )
 
 
