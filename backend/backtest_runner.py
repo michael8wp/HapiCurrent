@@ -48,6 +48,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend.position_projection import PositionProjection, PositionStep, position_steps
 from backend.risk import StopPolicy
 
 CONTRACT_VERSION = 1  # plugin contract version this runner supports; a manifest without it is read as 1
@@ -529,6 +530,14 @@ def _plugin_inputs(series, bound, symbol, companions, limits, t) -> PluginInputs
     return PluginInputs(by_timeframe, symbol, feeds)
 
 
+def replay_position(recorded: PositionProjection) -> list[PositionStep]:
+    """Lab replay of actual executions, not synthetic candle fills or a new trading decision."""
+    trace = list(position_steps(recorded.fills))
+    if not trace or (trace[-1].base_units, trace[-1].average_entry) != (recorded.base_units, recorded.average_entry):
+        raise ValueError('recorded position disagrees with its execution history')
+    return trace
+
+
 def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: dict | None = None,
                  fee_rate: str | Decimal = "0", fill_timing: str = "next_open",
                  start: int | None = None, end: int | None = None, apply_risk_stop: bool = False,
@@ -564,13 +573,12 @@ def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: d
     signal_exit_raised = 0
     signal_exit_suppressed = 0
 
-    candles = primary.candles
+    # Bound next-open fills and end marks as well as signal evaluations.
+    candles = primary.candles if end is None else primary.closed_until(end)
     for index, candle in enumerate(candles):
         t = candle.time + step  # decision time: this primary candle just closed
         if start is not None and t < start:
             continue
-        if end is not None and t > end:
-            break
 
         # 1. Manage an open position on this candle (only candles after the entry candle).
         if open_trade is not None and candle.time >= open_trade.entry_time:

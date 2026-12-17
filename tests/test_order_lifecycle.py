@@ -210,6 +210,167 @@ class OrderLifecycleTests(unittest.TestCase):
             self.submit(self.intent('f0'))
         self.assertEqual(self.count('orders'), len(cases) + 2)
 
+    def test_position_attribution_uses_execution_links_not_pair_or_map_order(self):
+        for client in ('one', 'two'):
+            self.submit(self.intent(client, bot=None, initiator=MANUAL))
+        mapping = {'two': 'other', 'one': 'first'}
+        lookup = self.store.project_order_positions
+        self.assertEqual(lookup('parent', 'main', mapping), {})
+        self.fill('one', 'part', CENT // 2, 4500)
+        self.fill('two', 'whole', CENT, 10000)
+        self.fill('one', 'rest', CENT // 2, 5000)
+        positions = lookup('parent', 'main', mapping)
+        self.assertEqual(positions['first'].average_entry, 9500)
+        self.assertEqual(positions['other'].average_entry, 10000)
+        self.assertEqual([f.execution_id for f in positions['first'].fills], ['x-part', 'x-rest'])
+        combined = lookup('parent', 'main', {'two': 'p', 'one': 'p'})['p']
+        self.assertEqual([f.execution_id for f in combined.fills], ['x-part', 'x-whole', 'x-rest'])
+        self.assertEqual(combined.average_entry, 9750)
+        self.assertEqual(lookup('parent', 'main', mapping), positions)
+        with self.assertRaisesRegex(ValueError, 'unknown_order'):
+            lookup('parent', 'wrong', mapping)
+
+    def test_position_replay_after_restart_omits_unmapped_and_rejects_cross_owner(self):
+        self.submit(self.intent('bot-buy'))
+        self.submit(self.intent('manual-buy', bot=None, initiator=MANUAL))
+        self.fill('bot-buy', 'partial', CENT // 2, 4700, fee=1)
+        self.cancel('bot-buy', 'cancel-rest', initiator=BOT, bot='bot')
+        self.fill('manual-buy', 'other', CENT, 10000)
+        lookup = self.connect().project_order_positions
+        position = lookup('parent', 'main', {'bot-buy': 'p'})['p']
+        self.assertEqual(position.base_units, CENT // 2)
+        self.assertEqual(position.fills[0].fee_units, 1)
+        with self.assertRaisesRegex(ValueError, 'position owner'):
+            lookup('parent', 'main', {'bot-buy': 'p', 'manual-buy': 'p'})
+
+    def test_lab_replays_journal_checkpoints_without_future_fills(self):
+        from backend import backtest_runner as lab
+        pid = self.submit(self.intent('entry')).position_id
+        snapshots = []
+        for command, quantity, quote in [('a', CENT // 4, 2000), ('b', 3 * CENT // 4, 7500)]:
+            self.fill('entry', command, quantity, quote, fee=1)
+            snapshots.append(self.store.order_positions('parent', 'main')[pid])
+        for name in ('reduce', 'close'):
+            self.submit(self.intent(name, side='sell', units=CENT // 2), position_id=pid)
+            self.fill(name, 'fill-' + name, CENT // 2, 5100)
+            snapshots.append(self.store.order_positions('parent', 'main')[pid])
+        recorded = self.connect().order_positions('parent', 'main')[pid]
+        trace = list(lab.replay_position(recorded))
+        self.assertEqual([row.base_units for row in trace], [CENT // 4, CENT, CENT // 2, 0])
+        self.assertEqual([row.average_entry for row in trace], [8000, 9500, 9500, None])
+        for row, snapshot in zip(trace, snapshots, strict=True):
+            self.assertEqual((row.base_units, row.average_entry, row.fill),
+                             (snapshot.base_units, snapshot.average_entry, snapshot.fills[-1]))
+        self.assertEqual(list(lab.replay_position(snapshots[0])), trace[:1])
+
+    def test_base_fee_cannot_consume_units_reserved_by_another_reduction(self):
+        for name in ('first', 'second'):
+            receipt = self.submit(self.intent(name, bot=None, initiator=MANUAL))
+            self.fill(name, 'fill-' + name, CENT, 9500)
+        pid = receipt.position_id
+        for name in ('sell-a', 'sell-b'):
+            reduction = self.intent(name, side='sell', units=CENT // 2, bot=None, initiator=MANUAL)
+            self.assertEqual(self.submit(reduction, position_id=pid).state, OrderState.OPEN)
+        before = self.store.order_positions('parent', 'main')
+        with self.assertRaisesRegex(ValueError, 'position_quantity_exceeded'):
+            self.store.fill_order('parent', 'main', 'sell-a',
+                                  OrderFill('execution', CENT // 2, 5000, 1, 'BTC', Instant(1100)),
+                                  command_id='fee-fill')
+        self.assertEqual(self.connect().order_positions('parent', 'main'), before)
+        self.assertEqual(self.store.order('parent', 'main', 'sell-a').state, OrderState.OPEN)
+        self.cancel('sell-b', 'free-headroom')
+        self.store.fill_order('parent', 'main', 'sell-a',
+                              OrderFill('execution', CENT // 2, 5000, 1, 'BTC', Instant(1100)),
+                              command_id='fee-fill')
+        self.assertEqual(self.store.order_positions('parent', 'main')[pid].base_units, CENT // 2 - 1)
+
+    def test_explicit_exit_cancels_only_the_linked_entry_remainder(self):
+        pid = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'partial', CENT // 2, 4500)
+        self.submit(self.intent('other'))
+        def exit_order(client, entry):
+            return self.submit(self.intent(client, side='sell', units=CENT // 2),
+                               position_id=pid, cancel_entry_id=entry)
+        self.assertEqual(exit_order('wrong', 'other').reason, 'position_entry_mismatch')
+        self.assertEqual(self.store.order('parent', 'main', 'other').state, OrderState.OPEN)
+        receipt = exit_order('protect', 'entry')
+        self.assertEqual(receipt.state, OrderState.OPEN)
+        self.assertEqual(exit_order('protect', 'entry'), receipt)
+        with self.assertRaisesRegex(ValueError, 'command ID conflict'):
+            exit_order('protect', None)
+        self.assertEqual(self.connect().order('parent', 'main', 'entry').state, OrderState.CANCELLED)
+        with self.assertRaisesRegex(ValueError, 'order_terminal'):
+            self.fill('entry', 'late', CENT // 2, 4500)
+        self.fill('protect', 'exit', CENT // 2, 5100)
+        self.assertEqual(self.connect().order_positions('parent', 'main')[pid].base_units, 0)
+
+    def test_protective_exit_failure_rolls_back_entry_cancellation(self):
+        from unittest.mock import patch
+        pid = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'partial', CENT // 2, 4500)
+        before = self.usd()
+        sell = self.intent('protect', side='sell', units=CENT // 2)
+        with patch.object(self.store, '_hold', side_effect=RuntimeError('failed exit hold')):
+            with self.assertRaisesRegex(RuntimeError, 'failed exit hold'):
+                self.submit(sell, position_id=pid, cancel_entry_id='entry')
+        self.assertEqual(self.usd(), before)
+        self.assertEqual(self.connect().order('parent', 'main', 'entry').state, OrderState.PARTIALLY_FILLED)
+        self.assertEqual(self.submit(sell, position_id=pid, cancel_entry_id='entry').state, OrderState.OPEN)
+
+    def test_durable_position_before_fill_and_restart_without_mapping(self):
+        first = self.submit(self.intent('entry'))
+        pid = first.position_id
+        self.assertTrue(pid)
+        self.assertEqual(self.submit(self.intent('entry')).position_id, pid)
+        self.assertEqual(self.store.order_positions('parent', 'main'), {})
+        self.fill('entry', 'part', CENT // 2, 4500)
+        self.fill('entry', 'rest', CENT // 2, 5000)
+        self.assertEqual(self.connect().order_positions('parent', 'main')[pid].average_entry, 9500)
+        with self.assertRaisesRegex(ValueError, 'command ID conflict'):
+            self.submit(self.intent('entry'), position_id=pid)
+        self.assertEqual(self.submit(self.intent('missing', side='sell')).reason, 'position_required')
+        sell = self.submit(self.intent('exit', side='sell'), position_id=pid)
+        self.assertEqual(sell.position_id, pid)
+        self.fill('exit', 'sold', CENT, 10000)
+        self.assertEqual(self.connect().order_positions('parent', 'main')[pid].base_units, 0)
+        self.assertEqual(self.submit(self.intent('reuse'), position_id=pid).reason, 'position_not_open')
+
+    def test_explicit_position_reference_is_scoped_and_does_not_enable_bot_adds(self):
+        pid = self.submit(self.intent('b')).position_id
+        self.fill('b', 'buy', CENT, 9000)
+        self.assertEqual(self.submit(self.intent('add'), position_id=pid).reason, 'position_add_disabled')
+        manual = self.intent('mine', bot=None, initiator=MANUAL)
+        self.assertEqual(self.submit(manual, position_id=pid).reason, 'position_not_open')
+        self.assertIsNone(self.store.order('parent', 'main', 'mine').position_id)
+
+    def test_pending_reductions_cannot_spend_another_positions_units(self):
+        ids = []
+        for client in ('a', 'b'):
+            ids.append(self.submit(self.intent(client, bot=None, initiator=MANUAL)).position_id)
+            self.fill(client, 'fill-' + client, CENT, 9000)
+        self.assertNotEqual(*ids)
+        def reduce(client):
+            return self.submit(self.intent(client, side='sell', units=CENT * 3 // 4,
+                                           bot=None, initiator=MANUAL), position_id=ids[0])
+        self.assertEqual(reduce('first').state, OrderState.OPEN)
+        self.assertEqual(reduce('overlap').reason, 'position_quantity_exceeded')
+        self.cancel('first', 'cancel')
+        self.assertEqual(reduce('retry').state, OrderState.OPEN)
+        self.fill('retry', 'sold', CENT * 3 // 4, 7500)
+        positions = self.connect().order_positions('parent', 'main')
+        self.assertEqual([positions[p].base_units for p in ids], [CENT // 4, CENT])
+
+    def test_cancel_entry_remainder_before_reducing_and_legacy_has_no_link(self):
+        intent = self.intent('entry')
+        self.assertEqual(self.store._position_binding(intent.payload()), (None, None))
+        pid = self.submit(intent).position_id
+        self.fill('entry', 'partial', CENT // 2, 4500)
+        def exit_half(client):
+            return self.submit(self.intent(client, side='sell', units=CENT // 2), position_id=pid)
+        self.assertEqual(exit_half('early').reason, 'position_entry_pending')
+        self.cancel('entry', 'cancel', initiator=BOT, bot='bot')
+        self.assertEqual(exit_half('later').position_id, pid)
+
     def test_partial_then_full_fill_moves_reservation_and_records_trades(self):
         self.submit(self.intent('o1'))
         with self.assertRaisesRegex(ValueError, 'fill_before_order'):
@@ -240,7 +401,7 @@ class OrderLifecycleTests(unittest.TestCase):
             self.fill('o1', 'fill-3', 100, 1)
         self.assertEqual(self.connect().order('parent', 'main', 'o1'), full)
         self.assertEqual(self.connect().open_orders('parent', 'main'), ())
-        sell = self.submit(self.intent('s1', side='sell', units=CENT // 2))
+        sell = self.submit(self.intent('s1', side='sell', units=CENT // 2), position_id=full.position_id)
         self.assertEqual((sell.reserved_asset, sell.reserved_units), ('BTC', CENT // 2))
         with self.assertRaisesRegex(ValueError, 'limit_violated'):
             self.fill('s1', 'sell-low', CENT // 2, 4999)

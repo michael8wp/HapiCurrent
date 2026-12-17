@@ -60,6 +60,16 @@ class ManifestTests(unittest.TestCase):
 
 
 class ExitTests(unittest.TestCase):
+    def test_window_cannot_fill_or_mark_using_later_candles(self):
+        plugin = ScriptedPlugin(entries=[1])
+        rows = [FLAT, FLAT, (101, 104, 100, 103), (999, 999, 999, 999)]
+        for timing in ('next_open', 'signal_close'):
+            for end, count in ((600, 2), (900, 3)):
+                with self.subTest(timing=timing, end=end):
+                    bounded = br.run_backtest(plugin, series_of(rows), symbol='XRP-USD', end=end, fill_timing=timing)
+                    prefix = br.run_backtest(plugin, series_of(rows[:count]), symbol='XRP-USD', fill_timing=timing)
+                    self.assertEqual(bounded, prefix)
+
     def test_default_stop_uses_fill_not_signal_close(self):
         rows = [FLAT, FLAT, (120, 120, 110, 115), (115, 115, 108, 110), FLAT]
         for rule in ({}, {"stop_loss": {"none": True}}):
