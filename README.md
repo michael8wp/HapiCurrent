@@ -66,7 +66,11 @@ The default server provides public Coinbase data, strategy and risk evaluation, 
 
 The backend library also includes the paper order executor, order admission, holds, lots and performance, archives, market evidence, the fill model, and XRPL asset support. These are exercised by tests rather than by the browser app.
 
-Next steps: engine work so plugins and the engine translate operations faithfully (positions built from multiple fills for scaling in, a per-venue maker/taker fee schedule, and a default stop in the risk check), then the WIT/WebAssembly plugin runtime.
+The risk engine owns `backend.risk.StopPolicy` (default loss distance: 10 percentage points of entry price). For plugin BUY sizing pass `plugin_exits=manifest["exits"]` to `evaluate_risk`. Explicit prices take precedence; an unresolved declared stop or a manual preview without a stop still needs input. The plugin cannot configure the fallback.
+
+To compare with source rules, pass `apply_risk_stop=True` to `run_backtest`. Both paths accept the same `stop_policy` object; sizing uses the reference price and simulation uses the fill. The runner records the configured percentage in PnL assumptions. Source-only runs remain the default and signal-only controls stay signal-only. This is not a live protective order.
+
+Next steps include multi-fill positions for scaling in, per-venue maker/taker fees and the WIT/WebAssembly plugin runtime.
 
 ## Browser application shell (development)
 

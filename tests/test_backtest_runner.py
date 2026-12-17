@@ -60,6 +60,25 @@ class ManifestTests(unittest.TestCase):
 
 
 class ExitTests(unittest.TestCase):
+    def test_default_stop_uses_fill_not_signal_close(self):
+        rows = [FLAT, FLAT, (120, 120, 110, 115), (115, 115, 108, 110), FLAT]
+        for rule in ({}, {"stop_loss": {"none": True}}):
+            plugin = ScriptedPlugin(entries=[1], exits=rule)
+            trades = br.run_backtest(plugin, series_of(rows), symbol="XRP-USD", apply_risk_stop=True)["trades"]
+            self.assertEqual(len(trades), 1)
+            trade = trades[0]
+            self.assertEqual(trade["exit_reason"], "stop")
+            self.assertEqual(Decimal(trade["exit_price"]), Decimal("108"))
+
+    def test_engine_stop_policy_is_replayable_and_declared_stop_wins(self):
+        from backend.risk import StopPolicy
+        rows = [FLAT, FLAT, FLAT, (100, 100, 84, 99), FLAT]
+        for exits, price in (({}, "85"), ({"stop_loss": {"pct": 5}}, "95")):
+            result = br.run_backtest(ScriptedPlugin(entries=[1], exits=exits), series_of(rows),
+                                     symbol="XRP-USD", apply_risk_stop=True, stop_policy=StopPolicy(Decimal("15")))
+            self.assertEqual(Decimal(result["trades"][0]["exit_price"]), Decimal(price))
+            self.assertEqual(result["pnl"]["assumptions"]["default_stop_pct"], "15")
+
     def test_entry_fills_next_open_and_target(self):
         rows = [FLAT, FLAT, (100, 100, 100, 100), (101, 106, 100, 105), FLAT]
         plugin = ScriptedPlugin(entries=[1], exits={"target": {"pct": 5}})

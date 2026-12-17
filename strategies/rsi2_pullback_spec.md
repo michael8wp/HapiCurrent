@@ -142,8 +142,8 @@ recorded reason.
 | Stop distance for sizing | none: there is no price stop | source |
 | Exposure ceilings | stay in risk policy, not in the plugin | decided |
 
-risk.py requires a stop price for a BUY (MISSING_STOP_PRICE). This strategy declares "stop_loss: none",
-so it is the first plugin that runs into that check (open decision 9).
+The source declares no stop. Engine risk sizing applies the host policy fallback (initially 10%).
+Use `apply_risk_stop=True` to test that overlay separately from source-only results.
 
 ## 7. Parameters table
 
@@ -291,7 +291,7 @@ with no state, globals or I/O, so the same contract can later be written in a la
 | Candles of 15m, 1h, 4h, 1d built from closed 5m candles | yes | runner resample helper |
 | Close-based invalidation and signal exit | yes | supported |
 | Max hold in candles | yes | supported |
-| Stop none with reason for a BUY | yes | MISSING_STOP_PRICE in risk.py (open decision 9) |
+| Stop none with reason for a BUY | yes | Risk policy fallback with plugin exits |
 | Configuration revision journaled beside the signal ID | yes | the plugin's signal dict carries it; the runner's EntrySignal does not yet |
 | Adding on a lower close | deferred | POSITION_ALREADY_OPEN blocks adding |
 

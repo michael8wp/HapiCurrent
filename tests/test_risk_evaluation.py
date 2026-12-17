@@ -231,6 +231,40 @@ class RiskEvaluationTests(unittest.TestCase):
         self.assertEqual(result.status, "approved")
         self.assertEqual(result.approved_quantity, Decimal("1.25"))
         self.assertIn("SELL_CAPPED_TO_UNRESERVED", result.reason_codes)
+
+    def test_plugin_default_sizes_like_explicit_ten_percent_stop(self):
+        policy = make_policy(per_trade_risk_fraction=Decimal("0.01"))
+        request = make_request(reference_price=Decimal("2.50"), stop_price=None)
+        expected = evaluate_risk(make_request(reference_price=Decimal("2.50"), stop_price=Decimal("2.25")),
+                                 policy, make_context(), evaluated_at=NOW)
+        self.assertIn("RISK_BUDGET_LIMIT", expected.reason_codes)
+        for exits in ({}, {"stop_loss": {"none": True}}):
+            result = evaluate_risk(request, policy, make_context(), evaluated_at=NOW, plugin_exits=exits)
+            self.assertEqual(result.approved_quantity, expected.approved_quantity)
+            self.assertIn("DEFAULT_STOP_10_PCT", result.reason_codes)
+        self.assertIsNone(request.stop_price)
+
+    def test_engine_policy_controls_fallback_not_manifest(self):
+        from backend.risk import StopPolicy
+        policy = make_policy(per_trade_risk_fraction=Decimal("0.01"))
+        expected = evaluate_risk(make_request(stop_price=Decimal("0.85")), policy, make_context(), evaluated_at=NOW)
+        result = evaluate_risk(make_request(stop_price=None), policy, make_context(), evaluated_at=NOW,
+                               plugin_exits={"stop_loss": {"none": True}, "default_stop_pct": 1},
+                               stop_policy=StopPolicy(Decimal("15")))
+        self.assertEqual(result.approved_quantity, expected.approved_quantity)
+        self.assertIn("DEFAULT_STOP_15_PCT", result.reason_codes)
+        for invalid in ("0", "100", "-1", "NaN", "Infinity"):
+            with self.assertRaises(ValueError):
+                StopPolicy(Decimal(invalid))
+
+    def test_default_never_replaces_declared_or_explicit_stop(self):
+        missing = evaluate_risk(make_request(stop_price=None), make_policy(), make_context(),
+                                evaluated_at=NOW, plugin_exits={"stop_loss": {"type": "atr"}})
+        self.assertIn("MISSING_STOP_PRICE", missing.reason_codes)
+        tight = evaluate_risk(make_request(stop_price=Decimal("0.999")), make_policy(), make_context(),
+                              evaluated_at=NOW, plugin_exits={})
+        self.assertIn("STOP_DISTANCE_BELOW_COST_FLOOR", tight.reason_codes)
+
     def test_missing_stop_is_reported_as_needs_input(self):
         result = evaluate_risk(
             make_request(stop_price=None),

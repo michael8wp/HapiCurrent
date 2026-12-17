@@ -165,6 +165,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(res["trades"][0]["exit_reason"], "timed_out")
         self.assertEqual(res["trades"][0]["candles_held"], 3)
 
+    def test_engine_stop_precedes_rsi_invalidation_only_in_risk_run(self):
+        closes = uptrend() + [1.44, 1.42, 1.0, 1.0, 1.0, 1.6]
+        res = br.run_backtest(r2.RSI2PullbackPlugin(P), self.series(closes),
+                              symbol="XRP-USD", apply_risk_stop=True)
+        self.assertTrue(res["pnl"]["assumptions"]["apply_risk_stop"])
+        self.assertEqual(res["trades"][0]["exit_reason"], "stop")
+
     def test_invalidation_exit_and_variant_without_it(self):
         closes = uptrend() + [1.44, 1.42, 1.0, 1.0, 1.0, 1.6]
         res = br.run_backtest(r2.RSI2PullbackPlugin(P), self.series(closes), symbol="XRP-USD")

@@ -48,6 +48,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend.risk import StopPolicy
+
 CONTRACT_VERSION = 1  # plugin contract version this runner supports; a manifest without it is read as 1
 TIMEFRAME_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
 OUTCOMES = ("signal", "no_signal", "no_setup", "stale", "incomplete")
@@ -529,7 +531,8 @@ def _plugin_inputs(series, bound, symbol, companions, limits, t) -> PluginInputs
 
 def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: dict | None = None,
                  fee_rate: str | Decimal = "0", fill_timing: str = "next_open",
-                 start: int | None = None, end: int | None = None) -> dict:
+                 start: int | None = None, end: int | None = None, apply_risk_stop: bool = False,
+                 stop_policy: StopPolicy = StopPolicy()) -> dict:
     manifest = validate_manifest(plugin.manifest)
     rule = (manifest.get("market") or {}).get("symbols")
     if rule is not None and not _symbol_allowed(rule, symbol):
@@ -680,10 +683,15 @@ def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: d
                     atr_value = None
                     if atr_rule.get("type") == "atr":
                         atr_value = atr(inputs[atr_rule.get("timeframe", primary_tf)], int(atr_rule.get("period", 14)))
+                    stop = stop_policy.fallback_long_stop(entry_price, exits) if apply_risk_stop else None
+                    if stop is None:
+                        stop = stop_price(atr_rule, entry_price, atr_value)
+                    elif "stop" not in priority:
+                        priority.insert(0, "stop")
                     open_trade = Trade(result.signal.signal_id, t, entry_time, entry_price)
                     position = {"signal": result.signal, "candles_held": 0, "highest_high": entry_price,
                                 "highest_close": entry_price, "plugin_state": {},
-                                "stop": stop_price(atr_rule, entry_price, atr_value), "trail": None}
+                                "stop": stop, "trail": None}
                     if fill_timing == "signal_close":
                         position["candles_held"] = 0
             elif open_trade is not None:
@@ -721,6 +729,8 @@ def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: d
             "assumptions": {
                 "fill_timing": fill_timing,
                 "fee_rate_per_side": str(fee),
+                "apply_risk_stop": apply_risk_stop,
+                "default_stop_pct": str(stop_policy.default_stop_pct) if apply_risk_stop else None,
                 "price_exit_fill": "at the exit level, or at the candle open if it opens beyond the level",
                 "close_exit_fill": "at the close of the candle where invalidation, signal exit or max hold fires",
                 "signal_exit_profit_only": "when exits.signal_exit.profit_only is true, a signal exit counts only if "
