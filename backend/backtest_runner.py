@@ -19,7 +19,10 @@ Exits are checked on each primary candle after entry, in a deterministic priorit
 against the candle's high/low; if the candle opens beyond the level, the open is used. Close-based
 exits (invalidation, signal exit) and the time stop are decided at the candle close and filled at
 that close. When a stop and a target are both touched in one candle, the stop wins unless the
-priority says otherwise: the intrabar path is unknown, so the worse case is assumed.
+priority says otherwise: the intrabar path is unknown, so the worse case is assumed. When the stop and
+the trailing stop are both touched, the higher of the two levels fills, because a falling price reaches
+it first. A trailing stop is either a percent below the highest close/high since entry, or a channel
+exit at the lowest low of the last N primary candles (exits.trailing_stop.type = "channel").
 
 PnL uses exact Decimal math from the candle prices as decimal text. Fees are a fraction per side.
 
@@ -45,8 +48,24 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+CONTRACT_VERSION = 1  # plugin contract version this runner supports; a manifest without it is read as 1
 TIMEFRAME_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
 OUTCOMES = ("signal", "no_signal", "no_setup", "stale", "incomplete")
+SIGNAL_KINDS = ("entry",)  # supported signal kinds; a missing kind means "entry"
+RESERVED_SIGNAL_KINDS = ("target_position",)  # named for later, not supported yet
+
+
+class SignalKindError(ValueError):
+    """A signal names a kind this runner does not support."""
+
+
+def check_signal_kind(kind: str) -> str:
+    """Return the kind if supported; refuse reserved and unknown kinds with distinct errors."""
+    if kind in SIGNAL_KINDS:
+        return kind
+    if kind in RESERVED_SIGNAL_KINDS:
+        raise SignalKindError(f"signal kind {kind!r} is reserved but not supported yet")
+    raise SignalKindError(f"unknown signal kind {kind!r}: supported kinds are {list(SIGNAL_KINDS)}")
 
 # Exit reasons follow the journal's exit reason set: invalidation, signal_exit, stop, target,
 # timed_out, manual, external_signal, interference, unfilled. The runner produces the first five
@@ -79,6 +98,10 @@ class EntrySignal:
     origin_candle_open: int
     signal_time: int
     entry_price: float | None = None
+    kind: str = "entry"
+
+    def __post_init__(self) -> None:
+        check_signal_kind(self.kind)
 
 
 @dataclass(frozen=True)
@@ -117,6 +140,207 @@ class StrategyPlugin(Protocol):
                       position: PositionView) -> ExitDecision: ...
 
 
+# ---------------------------------------------------------------------------------------------
+# Data feeds (additive, contract_version 1)
+# ---------------------------------------------------------------------------------------------
+
+FEED_KINDS = ("candles",)  # later kinds may include funding or book_summary
+TRADED = "traded"  # a feed's symbol: the symbol this run is bound to
+SYMBOL_PATTERNS = {"usd_spot": lambda s: s.endswith("-USD")}  # "USD spot pairs"
+
+
+@dataclass(frozen=True)
+class FeedKey:
+    """Identifies one data feed: which symbol, which timeframe, and which kind of data."""
+    symbol: str
+    timeframe: str
+    kind: str = "candles"
+
+
+class PluginInputs(dict):
+    """What a plugin receives for one evaluation.
+
+    Behaves as the timeframe-keyed dict of closed candles of the traded symbol that plugins get
+    today. In addition, every declared feed is available under its FeedKey, companion symbols
+    included, and symbol is the traded symbol this run is bound to.
+    """
+
+    def __init__(self, by_timeframe: dict, symbol: str, feeds: dict | None = None):
+        super().__init__(by_timeframe)
+        self.symbol = symbol
+        self.feeds = dict(feeds or {})
+
+    def feed(self, timeframe: str, symbol: str = TRADED, kind: str = "candles") -> list:
+        """Closed rows of one declared feed; symbol TRADED means the bound traded symbol."""
+        key = FeedKey(self.symbol if symbol == TRADED else symbol, timeframe, kind)
+        if key not in self.feeds:
+            raise KeyError(f"feed {key} was not supplied to this plugin")
+        return self.feeds[key]
+
+
+def _symbol_allowed(rule, symbol: str) -> bool:
+    if isinstance(rule, list):
+        return symbol in rule
+    return bool(SYMBOL_PATTERNS[rule](symbol))
+
+
+def validate_feeds(manifest: dict) -> None:
+    """Check the optional symbols rule and companion feeds list.
+
+    market.symbols: the symbol rule, a non-empty list of symbols or a pattern name ("usd_spot").
+    Absent: no restriction. A separate top-level "symbols" field is refused, so there is one source of truth.
+    feeds: a list of {symbol, timeframe, kind}; symbol defaults to "traded", kind to "candles".
+    Absent: the traded symbol on its declared timeframes, candles.
+    """
+    if "symbols" in manifest:
+        raise ManifestError("top-level symbols is not used: declare the symbol rule as market.symbols")
+    market = manifest.get("market")
+    if market is not None and not isinstance(market, dict):
+        raise ManifestError(f"market must be a mapping, got {market!r}")
+    if market is not None and "symbols" in market:
+        rule = market["symbols"]
+        ok_list = isinstance(rule, list) and rule and all(isinstance(s, str) and s for s in rule)
+        ok_pattern = isinstance(rule, str) and rule in SYMBOL_PATTERNS
+        if not (ok_list or ok_pattern):
+            raise ManifestError(f"market.symbols must be a non-empty list of symbols or one of "
+                                f"{sorted(SYMBOL_PATTERNS)}, got {rule!r}")
+    feeds = manifest.get("feeds")
+    if feeds is None:
+        return
+    if not isinstance(feeds, list):
+        raise ManifestError("feeds must be a list of feed declarations")
+    for feed in feeds:
+        if not isinstance(feed, dict):
+            raise ManifestError(f"feed declaration must be a mapping, got {feed!r}")
+        unknown = set(feed) - {"symbol", "timeframe", "kind"}
+        if unknown:
+            raise ManifestError(f"unknown feed fields {sorted(unknown)}")
+        kind = feed.get("kind", "candles")
+        if kind not in FEED_KINDS:
+            raise ManifestError(f"unknown feed kind {kind!r}: supported kinds are {list(FEED_KINDS)}")
+        tf = feed.get("timeframe")
+        if tf not in TIMEFRAME_SECONDS:
+            raise ManifestError(f"unknown feed timeframe {tf!r}")
+        sym = feed.get("symbol", TRADED)
+        if not isinstance(sym, str) or not sym:
+            raise ManifestError(f"feed symbol must be a non-empty string, got {sym!r}")
+
+
+def resolve_feeds(manifest: dict, symbol: str) -> list[FeedKey]:
+    """The feeds a run on symbol must supply: the traded symbol's declared timeframes plus companions."""
+    keys = [FeedKey(symbol, manifest["primary_timeframe"])]
+    keys += [FeedKey(symbol, tf) for tf in manifest.get("informative_timeframes", [])]
+    for feed in manifest.get("feeds") or []:
+        sym = feed.get("symbol", TRADED)
+        key = FeedKey(symbol if sym == TRADED else sym, feed["timeframe"], feed.get("kind", "candles"))
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def bind_series(series: dict, symbol: str, needed: list[FeedKey]) -> dict:
+    """Map supplied data onto feed keys. Plain timeframe keys mean the traded symbol's candles."""
+    bound = {}
+    for key, value in series.items():
+        if isinstance(key, FeedKey):
+            bound[key] = value
+        elif isinstance(key, str):
+            bound[FeedKey(symbol, key)] = value
+        else:
+            raise ValueError(f"series keys must be timeframes or FeedKey, got {key!r}")
+    for key in needed:
+        if key not in bound:
+            if key.symbol != symbol:
+                raise ValueError(f"missing companion feed {key.symbol} {key.timeframe} {key.kind}: "
+                                 "the manifest declares it, but no data was supplied for it")
+            if key.kind != "candles" or key.timeframe == needed[0].timeframe:
+                raise ValueError(f"missing feed {key.symbol} {key.timeframe} {key.kind}")
+    return bound
+
+
+# ---------------------------------------------------------------------------------------------
+# Scaling plan (declared now, executed later; additive, contract_version 1)
+# ---------------------------------------------------------------------------------------------
+
+SCALING_MODES = ("none", "scale_in")
+SCALING_DIRECTIONS = ("adverse", "favorable")
+SCALING_REFERENCES = ("previous_fill", "first_fill")
+SCALING_UNITS = ("percent", "atr")
+MAX_SCALING_LEGS = 10  # upper bound for a declared plan; the risk caps still apply when legs are executed
+SCALING_NOT_EXECUTED = "scaling declared but not executed: the runner trades single entries only"
+_SCALE_IN_FIELDS = {"mode", "max_legs", "trigger", "leg_weights", "status"}
+_TRIGGER_FIELDS = {"direction", "reference", "unit", "value"}
+
+
+def _positive_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def scaling_plan(manifest: dict) -> dict | None:
+    """The manifest's reentry.scaling value, or None when absent."""
+    reentry = manifest.get("reentry")
+    return reentry.get("scaling") if isinstance(reentry, dict) else None
+
+
+def validate_scaling(manifest: dict) -> None:
+    """Check reentry.scaling.
+
+    Absent, the string "none", a string starting with "none " (older descriptive text), or
+    a mapping with mode "none" mean no scaling. A scale_in plan is
+    {"mode": "scale_in", "max_legs": int >= 2, "trigger": {"direction": adverse|favorable,
+     "reference": previous_fill|first_fill, "unit": percent|atr, "value": > 0},
+     "leg_weights": "equal" or a list of max_legs positive numbers, optional "status": text}.
+    """
+    plan = scaling_plan(manifest)
+    if plan is None:
+        return
+    if isinstance(plan, str):
+        if plan == "none" or plan.startswith("none "):
+            return
+        raise ManifestError(f"reentry.scaling text must be 'none', got {plan!r}")
+    if not isinstance(plan, dict):
+        raise ManifestError(f"reentry.scaling must be 'none' or a mapping, got {plan!r}")
+    mode = plan.get("mode")
+    if mode not in SCALING_MODES:
+        raise ManifestError(f"reentry.scaling mode must be one of {list(SCALING_MODES)}, got {mode!r}")
+    if mode == "none":
+        if set(plan) - {"mode"}:
+            raise ManifestError("reentry.scaling mode none takes no other fields")
+        return
+    unknown = set(plan) - _SCALE_IN_FIELDS
+    if unknown:
+        raise ManifestError(f"unknown reentry.scaling fields {sorted(unknown)}")
+    legs = plan.get("max_legs")
+    if isinstance(legs, bool) or not isinstance(legs, int) or not 2 <= legs <= MAX_SCALING_LEGS:
+        raise ManifestError(f"reentry.scaling max_legs must be an integer from 2 to {MAX_SCALING_LEGS}, got {legs!r}")
+    trigger = plan.get("trigger")
+    if not isinstance(trigger, dict):
+        raise ManifestError("reentry.scaling scale_in needs a trigger mapping")
+    unknown = set(trigger) - _TRIGGER_FIELDS
+    if unknown:
+        raise ManifestError(f"unknown reentry.scaling trigger fields {sorted(unknown)}")
+    for field, allowed in (("direction", SCALING_DIRECTIONS), ("reference", SCALING_REFERENCES), ("unit", SCALING_UNITS)):
+        if trigger.get(field) not in allowed:
+            raise ManifestError(f"reentry.scaling trigger {field} must be one of {list(allowed)}, "
+                                f"got {trigger.get(field)!r}")
+    if not _positive_number(trigger.get("value")):
+        raise ManifestError(f"reentry.scaling trigger value must be a positive number, got {trigger.get('value')!r}")
+    weights = plan.get("leg_weights", "equal")
+    if weights != "equal":
+        if not (isinstance(weights, list) and len(weights) == legs and all(_positive_number(w) for w in weights)):
+            raise ManifestError("reentry.scaling leg_weights must be 'equal' or a list of max_legs positive numbers")
+    if "status" in plan and not isinstance(plan["status"], str):
+        raise ManifestError("reentry.scaling status must be text")
+
+
+def scaling_execution_note(manifest: dict) -> str | None:
+    """A note when a scale_in plan is declared; the runner does not execute adds yet."""
+    plan = scaling_plan(manifest)
+    if isinstance(plan, dict) and plan.get("mode") == "scale_in":
+        return SCALING_NOT_EXECUTED
+    return None
+
+
 class ManifestError(ValueError):
     pass
 
@@ -124,6 +348,12 @@ class ManifestError(ValueError):
 def validate_manifest(manifest: dict) -> dict:
     """Check what the runner needs to run safely. A plugin without declared invalidation is malformed,
     unless the manifest marks itself as a control replay of a strategy that is being retired."""
+    contract = manifest.get("contract_version", CONTRACT_VERSION)
+    if isinstance(contract, bool) or not isinstance(contract, int) or contract < 1:
+        raise ManifestError(f"contract_version must be a positive integer, got {contract!r}")
+    if contract > CONTRACT_VERSION:
+        raise ManifestError(f"unsupported contract_version {contract}: this runner supports contract_version "
+                            f"{CONTRACT_VERSION}")
     for key in ("strategy_id", "strategy_version", "primary_timeframe"):
         if not manifest.get(key):
             raise ManifestError(f"manifest is missing {key}")
@@ -144,6 +374,8 @@ def validate_manifest(manifest: dict) -> dict:
     priority = exits.get("priority", DEFAULT_EXIT_PRIORITY)
     if any(p not in DEFAULT_EXIT_PRIORITY for p in priority):
         raise ManifestError("unknown exit kind in exits.priority")
+    validate_feeds(manifest)
+    validate_scaling(manifest)
     return manifest
 
 
@@ -287,10 +519,25 @@ def _declares_any_exit(exits: dict) -> bool:
     return any(exits.get(k) and not (isinstance(exits.get(k), dict) and exits[k].get("none")) for k in keys)
 
 
-def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: str, params: dict | None = None,
+def _plugin_inputs(series, bound, symbol, companions, limits, t) -> PluginInputs:
+    by_timeframe = {tf: series[tf].closed_until(t, limits.get(tf)) for tf in series}
+    feeds = {FeedKey(symbol, tf): rows for tf, rows in by_timeframe.items()}
+    for key in companions:
+        feeds[key] = bound[key].closed_until(t, limits.get(key.timeframe))
+    return PluginInputs(by_timeframe, symbol, feeds)
+
+
+def run_backtest(plugin: StrategyPlugin, series: dict, *, symbol: str, params: dict | None = None,
                  fee_rate: str | Decimal = "0", fill_timing: str = "next_open",
                  start: int | None = None, end: int | None = None) -> dict:
     manifest = validate_manifest(plugin.manifest)
+    rule = (manifest.get("market") or {}).get("symbols")
+    if rule is not None and not _symbol_allowed(rule, symbol):
+        raise ManifestError(f"symbol {symbol} is outside the plugin's market.symbols rule {rule!r}")
+    needed = resolve_feeds(manifest, symbol)
+    bound = bind_series(series, symbol, needed)
+    companions = [k for k in needed if k.symbol != symbol or k.kind != "candles"]
+    series = {k.timeframe: s for k, s in bound.items() if k.symbol == symbol and k.kind == "candles"}
     params = dict(params or {})
     fee = _dec(fee_rate)
     primary_tf = manifest["primary_timeframe"]
@@ -311,6 +558,8 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
     position: dict = {}
     previous_outcome = None
     skipped_while_open = 0
+    signal_exit_raised = 0
+    signal_exit_suppressed = 0
 
     candles = primary.candles
     for index, candle in enumerate(candles):
@@ -330,14 +579,30 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
                 price = candle.open if candle.open < stop else stop
                 fired["stop"] = (price, t, "stop")
             trail_rule = exits.get("trailing_stop")
-            if trail_rule:
-                basis = position["highest_close"] if trail_rule.get("basis", "close") == "close" else position["highest_high"]
-                level = basis * (Decimal(1) - _dec(trail_rule["pct"]) / Decimal(100))
-                if position.get("trail") is None or level > position["trail"]:
+            if trail_rule and not trail_rule.get("none"):
+                trail_detail = "trailing_stop"
+                if trail_rule.get("type", "percent") == "channel":
+                    # Channel exit (Donchian style): the lowest low of the last N primary candles before
+                    # this one. It follows the channel down as well as up unless ratchet is true.
+                    lookback = int(trail_rule["lookback_candles"])
+                    prior = candles[max(0, index - lookback):index]
+                    level = min(c.low for c in prior) if len(prior) == lookback else None
+                    if trail_rule.get("ratchet") and level is not None and position.get("trail") is not None:
+                        level = max(level, position["trail"])
                     position["trail"] = level
-                if candle.low <= position["trail"]:
+                    trail_detail = f"trailing_stop: channel low of the last {lookback} candles"
+                else:
+                    basis = position["highest_close"] if trail_rule.get("basis", "close") == "close" else position["highest_high"]
+                    level = basis * (Decimal(1) - _dec(trail_rule["pct"]) / Decimal(100))
+                    if position.get("trail") is None or level > position["trail"]:
+                        position["trail"] = level
+                if position.get("trail") is not None and candle.low <= position["trail"]:
                     price = candle.open if candle.open < position["trail"] else position["trail"]
-                    fired["trailing_stop"] = (price, t, "trailing_stop")
+                    fired["trailing_stop"] = (price, t, trail_detail)
+            if "stop" in fired and "trailing_stop" in fired and fired["stop"][0] != fired["trailing_stop"][0]:
+                # Both are sell levels below the market. On the way down the higher one is reached first,
+                # so it is the one that fills; equal prices (a gap through both) fall back to priority.
+                del fired["stop" if fired["stop"][0] < fired["trailing_stop"][0] else "trailing_stop"]
             pct = target_pct_at(exits.get("target"), position["candles_held"])
             if pct is not None:
                 level = open_trade.entry_price * (Decimal(1) + pct / Decimal(100))
@@ -345,7 +610,7 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
                     price = candle.open if candle.open > level else level
                     fired["target"] = (price, t, "target")
 
-            view_candles = {tf: series[tf].closed_until(t, limits.get(tf)) for tf in series}
+            view_candles = _plugin_inputs(series, bound, symbol, companions, limits, t)
             view = PositionView(position["signal"], open_trade.entry_time, open_trade.entry_price,
                                 position["candles_held"], position["highest_high"], position["highest_close"],
                                 dict(position.get("plugin_state", {})))
@@ -353,9 +618,17 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
             if decision.invalidation:
                 fired["invalidation"] = (candle.close, t, decision.detail or "invalidation")
             if decision.signal_exit:
-                fired["signal_exit"] = (candle.close, t, decision.detail or "signal_exit")
+                signal_exit_raised += 1
+                signal_rule = exits.get("signal_exit") or {}
+                # Profit-only signal exit, checked by the runner: the fee-inclusive net return at this
+                # candle's close (where a signal exit fills) must be strictly above 0.
+                net_at_close = (candle.close * (1 - fee)) / (open_trade.entry_price * (1 + fee)) - 1
+                if signal_rule.get("profit_only") and not net_at_close > 0:
+                    signal_exit_suppressed += 1
+                else:
+                    fired["signal_exit"] = (candle.close, t, decision.detail or "signal_exit")
             max_hold = exits.get("max_hold")
-            if max_hold:
+            if max_hold and not max_hold.get("none"):
                 held_minutes = position["candles_held"] * step / 60
                 if "candles" in max_hold and position["candles_held"] >= max_hold["candles"]:
                     fired["timed_out"] = (candle.close, t, "max_hold")
@@ -376,7 +649,7 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
                 position = {}
 
         # 2. Entry evaluation at this close.
-        inputs = {tf: series[tf].closed_until(t, limits.get(tf)) for tf in series}
+        inputs = _plugin_inputs(series, bound, symbol, companions, limits, t)
         result = plugin.evaluate_entry(inputs, t, params)
         outcome = result.outcome
         counts[outcome] = counts.get(outcome, 0) + 1
@@ -450,8 +723,13 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
                 "fee_rate_per_side": str(fee),
                 "price_exit_fill": "at the exit level, or at the candle open if it opens beyond the level",
                 "close_exit_fill": "at the close of the candle where invalidation, signal exit or max hold fires",
+                "signal_exit_profit_only": "when exits.signal_exit.profit_only is true, a signal exit counts only if "
+                                           "the fee-inclusive net return at that candle close is strictly above 0",
                 "same_candle_conflict": "resolved by exits.priority; default puts stop before target",
-                "trailing_stop": "level from the highest close (or high) of earlier candles since entry",
+                "trailing_stop": "percent type: level from the highest close (or high) of earlier candles since entry; "
+                                 "channel type: lowest low of the last N primary candles before the current one",
+                "stop_and_trailing_same_candle": "when both protective levels are touched in one candle, the higher "
+                                                 "fill price is used (it is reached first on the way down)",
                 "position_size": "one full unit per trade, compounded in sequence",
             },
             "trade_count": len(closed),
@@ -462,6 +740,8 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
             "max_drawdown": str(max_dd),
             "exit_reason_counts": _count([tr.exit_reason for tr in closed]),
             "signals_skipped_while_in_position": skipped_while_open,
+            "signal_exit_raised": signal_exit_raised,
+            "signal_exit_suppressed_not_in_profit": signal_exit_suppressed,
             "open_at_end": open_at_end,
         }
 
@@ -475,6 +755,7 @@ def run_backtest(plugin: StrategyPlugin, series: dict[str, Series], *, symbol: s
             "outcome_counts": counts,
             "signal_count": sum(1 for row in evaluations if row[1] == "signal"),
             "unique_signal_ids": len({row[2] for row in evaluations if row[1] == "signal"}),
+            **({"scaling": scaling_execution_note(manifest)} if scaling_execution_note(manifest) else {}),
         },
         "signals": [{
             "signal_id": s.signal_id, "strategy_id": s.strategy_id, "symbol": s.symbol, "timeframe": s.timeframe,
