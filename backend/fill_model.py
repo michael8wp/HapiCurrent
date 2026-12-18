@@ -623,7 +623,8 @@ def _fill(draft, liquidity, parts, executed_us, executed_ns):
     if quote_units < 1:
         quote_units = 1 if o.side is OrderSide.BUY else 0
     profile = ctx.profile
-    estimate = fee_estimate(profile, quote_exact / 10**o.quote_places, liquidity)
+    estimate = fee_estimate(profile, quote_exact / 10**o.quote_places, liquidity,
+                            base_quantity=Fraction(base_units, 10**o.base_places))
     reason, fee_exact, fee_units, fee_asset = estimate.reason, None, None, None
     if reason is None:
         if estimate.currency is None:
@@ -668,7 +669,7 @@ class ConservativeQueueModel(FillModel):
     consumed-liquidity ledger; a resting remainder starts behind 100% of the visible same-side quantity at its
     exact limit price and advances only on qualifying observed executions (cancellations give no credit)."""
     model_id = STANDARD_MODEL
-    version = "1"
+    version = "2"
     authoritative = True
     queue_fraction = Fraction(1)
 
@@ -974,7 +975,7 @@ class PriceCrossingReference(FillModel):
     """Reference/diagnostic: fills the whole remainder at the limit the moment the opposite best price
     crosses it. For comparison and diagnostics only; never authoritative."""
     model_id = "reference.price_crossing"
-    version = "1"
+    version = "2"
 
     def evaluate(self, context: FillContext) -> FillProposal:
         draft = _Draft(self, context)

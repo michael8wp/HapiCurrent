@@ -54,6 +54,23 @@ def profile(**changes):
 
 
 class MarketContractTests(unittest.TestCase):
+    def test_base_sell_fee_bound_covers_split_rounding_and_both_roles(self):
+        from backend.market_evidence import base_sell_fee_bound
+        prof = profile(fee_currency='BTC', tiers=(FeeTier('base', '0', '0.006', '0.004'),))
+        self.assertEqual(fee_estimate(prof, 100, 'maker').reason, 'base_quantity_required')
+        self.assertEqual(base_sell_fee_bound(prof, 100, max_charges=1), 1)
+        self.assertEqual(base_sell_fee_bound(prof, 100, max_charges=2), 2)
+        self.assertEqual(base_sell_fee_bound(prof, 1000, max_charges=1), 6)
+        zero = replace(prof, tiers=(FeeTier('base', '0', '0', '0'),))
+        self.assertEqual(base_sell_fee_bound(zero, 100, max_charges=5), 0)
+        for n in (None, 0, -1, True, 1.1):
+            with self.assertRaises(ValueError):
+                base_sell_fee_bound(prof, 100, max_charges=n)
+        for unknown in (replace(prof, tier=None), profile(), profile(fee_currency='EUR')):
+            with self.assertRaises(ValueError):
+                base_sell_fee_bound(unknown, 100, max_charges=2)
+
+
     def test_depth_from_fixtures_keeps_exact_levels_and_precision(self):
         cb = depth_from_evidence(evidence('coinbase_book'))
         self.assertEqual((cb.family, cb.instrument, cb.depth_limit), (CB, 'BTC-USD', 5))

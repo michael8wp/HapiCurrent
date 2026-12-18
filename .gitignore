@@ -38,3 +38,7 @@ Thumbs.db
 /BUILD_PLAN_CURRENT.md
 /BUILD_PLAN_PH2.md
 /setup_git_identity.ps1
+baselines/turtle_s1_sweep_2026-12-16.json
+baselines/strategy001_first_run_2026-12-16.json
+baselines/strategy001_first_run_2026-12-16_signals.csv
+baselines/rsi2_sweep_2026-12-16.json

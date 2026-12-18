@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 
@@ -12,6 +13,26 @@ from contracts import (
     RiskEvaluationResult,
     RiskPolicy,
 )
+
+
+@dataclass(frozen=True)
+class StopPolicy:
+    """Host policy in percentage points, independent of the plugin and v1 preview payload."""
+    default_stop_pct: Decimal = Decimal("10")
+
+    def __post_init__(self) -> None:
+        pct = self.default_stop_pct
+        if not isinstance(pct, Decimal) or not pct.is_finite() or not 0 < pct < 100:
+            raise ValueError("default_stop_pct must be a Decimal between 0 and 100 exclusive")
+
+    def fallback_long_stop(self, entry: Decimal, exits: dict | None) -> Decimal | None:
+        """Never substitute a default for an unresolved declared stop or manual input."""
+        if exits is None:
+            return None
+        rule = exits.get("stop_loss")
+        if rule is not None and rule != {} and not (isinstance(rule, dict) and rule.get("none") is True):
+            return None
+        return entry * (Decimal(100) - self.default_stop_pct) / Decimal(100)
 
 
 def _result(
@@ -35,6 +56,8 @@ def evaluate_risk(
     context: RiskEvaluationContext | None,
     *,
     evaluated_at: datetime,
+    plugin_exits: dict | None = None,
+    stop_policy: StopPolicy = StopPolicy(),
 ) -> RiskEvaluationResult:
     """Evaluate one candidate with explicit policy, account, venue and time inputs."""
     if request is None or policy is None or context is None:
@@ -147,7 +170,11 @@ def evaluate_risk(
             reason_codes=codes,
         )
 
-    if request.stop_price is None:
+    # Only engine callers supply manifest exits. Raw preview requests still need a price.
+    stop = request.stop_price
+    if stop is None:
+        stop = stop_policy.fallback_long_stop(request.reference_price, plugin_exits)
+    if stop is None:
         return _result(
             "needs_input",
             code="MISSING_STOP_PRICE",
@@ -173,7 +200,6 @@ def evaluate_risk(
         )
 
     entry = request.reference_price
-    stop = request.stop_price
     if stop >= entry:
         return _result(
             "rejected",
@@ -234,6 +260,8 @@ def evaluate_risk(
         )
     binding = [code for code, cap in caps.items() if cap == limiting_quantity]
     codes = binding or ["RISK_EVALUATED"]
+    if request.stop_price is None:
+        codes.append(f"DEFAULT_STOP_{stop_policy.default_stop_pct.normalize():f}_PCT")
     if quantity < limiting_quantity:
         codes.append("ROUNDED_TO_VENUE_STEP")
     return RiskEvaluationResult(

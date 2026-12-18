@@ -1,3 +1,5 @@
+import { mountReview, reviewPanel } from "../overview/inventory.js";
+
 let controller = null;
 function setStatus(text, state) {
     const tag = document.querySelector("#strategy-preview-status");
@@ -26,6 +28,7 @@ function showResult(payload) {
 }
 export function render(root) {
     root.innerHTML = `<div class="page-intro"><p class="eyebrow">STRATEGY TESTING</p><h2>Bots</h2><p class="muted">Evaluate candidates using the latest available public Coinbase candles. This is not a continuous live strategy runner and does not run a bot.</p></div>
+        ${reviewPanel}
         <section class="panel domain-panel" aria-labelledby="strategy-preview-title"><div class="panel-heading"><div><p class="eyebrow">UNVALIDATED RESEARCH CANDIDATE</p><h3 id="strategy-preview-title">XRP-USD strategy preview</h3></div><span id="strategy-preview-status" class="status-tag" role="status" aria-live="polite" data-state="loading">Loading</span></div>
             <div class="strategy-summary"><span class="strategy-symbol">XRP-USD</span><div><strong>xrp-donchian48-er24-long-v1</strong><p class="muted">Long-only signal evaluator · completed 5m candles with 1h and 4h gates</p></div></div>
             <p id="strategy-preview-result" class="domain-result" aria-live="polite">Requesting Coinbase public history…</p><p id="strategy-preview-meta" class="domain-note">Evaluation is refreshed when this view opens.</p>
@@ -34,18 +37,20 @@ export function render(root) {
 }
 export async function mount() {
     controller = new AbortController();
+    const {signal} = controller;
+    void mountReview(signal);
     const evaluatedAt = new Date().toISOString();
     try {
         const response = await fetch("/api/v1/strategy/evaluate", {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ strategy_id: "xrp-donchian48-er24-long-v1", symbol: "XRP-USD", evaluated_at: evaluatedAt, max_data_age_seconds: 300 }),
-            signal: controller.signal,
+            signal,
         });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.detail?.code || `HTTP ${response.status}`);
-        if (!controller.signal.aborted) showResult(payload);
+        if (!signal.aborted) showResult(payload);
     } catch (error) {
-        if (error.name !== "AbortError" && !controller?.signal.aborted) showError(error.message);
+        if (error.name !== "AbortError" && !signal.aborted) showError(error.message);
     }
 }
 export function unmount() { controller?.abort(); controller = null; }

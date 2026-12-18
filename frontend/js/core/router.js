@@ -4,6 +4,7 @@ const routes = {
     "/trading": () => import("../pages/trading/index.js"),
     "/bots": () => import("../pages/bots/index.js"),
     "/analytics": () => import("../pages/analytics/index.js"),
+    "/review": () => import("../pages/review/index.js"),
     "/settings": () => import("../pages/settings/index.js"),
 };
 

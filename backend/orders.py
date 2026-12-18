@@ -253,6 +253,7 @@ class OrderReceipt:
     revision: int
     updated_us: Instant
     updated_remainder_ns: int
+    position_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

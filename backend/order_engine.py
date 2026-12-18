@@ -7,6 +7,7 @@ with the hold, release and trade events in the book stream. Paper only; no venue
 
 from contextlib import closing, nullcontext
 from dataclasses import replace
+from typing import TYPE_CHECKING
 from fractions import Fraction
 import json
 import math
@@ -17,6 +18,7 @@ from backend.manual_funding import FundingState, Initiator
 from backend.orders import (OrderEvent, OrderFill, OrderIntent, OrderReceipt, OrderSide, OrderState,
                             OrderType, TimeInForce, TradingMode, at_or_after, expired_at, fill_violation, provably_before,
                             rejection, valid_id)
+from backend.position_projection import PositionProjection, project_position
 from backend.performance import TradeFill
 from backend.capabilities import Action
 from backend.admission import (DEFAULT_EXPOSURE_PERCENT, DEFAULT_TOTAL_EXPOSURE_PERCENT, TOTAL_KEY,
@@ -42,6 +44,14 @@ def _command(value):
 class OrderEngine:
     """Mixed into SQLiteBooks: the only writer of orders and of order holds, releases and fills."""
 
+    if TYPE_CHECKING:
+        from sqlite3 import Connection
+
+        from backend.clocks import Clock
+
+        _clock: Clock
+        def _connect(self) -> Connection: ...  # supplied by SQLiteBooks
+
     # ---- reads -------------------------------------------------------------------------------
     def order(self, account_id, book_id, client_order_id):
         with closing(self._connect()) as db, db:
@@ -55,6 +65,57 @@ class OrderEngine:
                                                 (account_id, book_id))]
             receipts = (self._receipt(db, account_id, book_id, c) for c in clients)
             return tuple(r for r in receipts if r.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED))
+
+    def project_order_positions(self, account_id: str, book_id: str,
+                                order_positions: dict[str, str]) -> dict[str, PositionProjection]:
+        """Read-only replay of explicitly mapped orders, not a durable allocation or approval.
+
+        Unmapped orders and standalone trades are outside this view. An unfilled
+        order contributes no position. Each client order belongs to one position.
+        """
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._project_orders(db, account_id, book_id, order_positions)
+
+    def order_positions(self, account_id: str, book_id: str) -> dict[str, PositionProjection]:
+        """Replay only engine-bound orders. Legacy orders and standalone trades stay unassigned."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            return self._project_orders(db, account_id, book_id, self._position_links(db, account_id, book_id))
+
+    @staticmethod
+    def _position_links(db, account, book):
+        rows = db.execute("""SELECT client, json_extract(payload, '$[17].position') FROM orders
+                             WHERE account=? AND book=? AND json_extract(payload, '$[17].position') IS NOT NULL""",
+                          (account, book))
+        return dict(rows)
+
+    def _project_orders(self, db, account_id, book_id, order_positions):
+        grouped: dict[str, list[tuple[int, TradeFill]]] = {}
+        for client, position in order_positions.items():
+            if not valid_id(position):
+                raise ValueError('invalid position ID')
+            intent = self._intent(self._order_row(db, account_id, book_id, client))
+            rows = db.execute("""
+                SELECT e.execution, t.seq, t.bot, t.side, t.base, t.base_scale, t.base_units,
+                       t.quote, t.quote_scale, t.quote_units, t.fee_units, t.fee_asset,
+                       t.executed_us, t.executed_ns
+                FROM order_events e LEFT JOIN trades t
+                  ON t.account=e.account AND t.execution=e.execution AND t.book=?
+                WHERE e.account=? AND e.client=? AND e.kind='filled'
+            """, (book_id, account_id, client))
+            for execution, seq, bot, side, base, bs, bu, quote, qs, qu, fee, asset, us, ns in rows:
+                if seq is None or (bot, side, base, bs, quote, qs) != (
+                        intent.bot_id, intent.side.value, intent.base, intent.base_places,
+                        intent.quote, intent.quote_places):
+                    raise ValueError('missing or mismatched order execution')
+                fill = TradeFill(account_id, book_id, bot, execution, side, base, bs, int(bu),
+                                 quote, qs, int(qu), None if fee is None else int(fee), asset, Instant(us), ns)
+                grouped.setdefault(position, []).append((seq, fill))
+
+        # Interleaved orders share the book sequence, not order revision or wall time.
+        return {pid: project_position(pid, (fill for _, fill in sorted(entries, key=lambda item: item[0])))
+                for pid, entries in grouped.items()}
 
     def order_events(self, account_id, book_id, client_order_id):
         with closing(self._connect()) as db, db:
@@ -106,7 +167,8 @@ class OrderEngine:
             reserved = int(held[0])
         asset = intent.quote if intent.side is OrderSide.BUY else intent.base
         return OrderReceipt(account, book, client, intent.bot_id, state, event[4], intent.base_units, filled,
-                            intent.base_units - filled, asset, reserved, hold, revision, Instant(event[8]), event[9])
+                            intent.base_units - filled, asset, reserved, hold, revision, Instant(event[8]), event[9],
+                            self._position_binding(row[5])[1])
 
     # ---- shared write helpers ----------------------------------------------------------------
     def _order_journal(self, db, account, book, commands):
@@ -175,9 +237,76 @@ class OrderEngine:
                        intent.bot_id, asset, scale, units, received, processed)
 
     # ---- submit ------------------------------------------------------------------------------
+    @staticmethod
+    def _position_binding(payload):
+        data = json.loads(payload)
+        if len(data) == 17:  # legacy intent, no attribution
+            return None, None
+        return data[17]['requested'], data[17]['position']
+
+    @staticmethod
+    def _unallocated_units(db, journal, account, book, bot, asset):
+        """Free units less the portion of tracked inventory not already on sell hold.
+
+        Use posted integer quantities, not prices, estimated fees or tax-lot identity.
+        Standalone and legacy executions change the ledger but never imply a link.
+        """
+        events = db.execute("""
+            SELECT e.execution, e.hold, o.side FROM orders o
+            JOIN order_events e ON e.account=o.account AND e.client=o.client
+            WHERE o.account=? AND o.book=? AND o.bot IS ? AND o.base=?
+              AND json_extract(o.payload, '$[17].position') IS NOT NULL
+        """, (account, book, bot, asset))
+        tracked = held = 0
+        for execution, hold, side in events:
+            if execution is not None:
+                command = journal.executions[execution]
+                fill = journal.history[command][2]
+                tracked += fill.base_units if side == 'buy' else -fill.base_units
+                tracked -= fill.fee_in(asset)
+            if side == 'sell' and hold is not None and hold not in journal.released:
+                held += journal.holds[hold][3]
+        if held > tracked:
+            raise ValueError('position_inventory_mismatch')
+        return funding.free_units(journal, bot, asset) - (tracked - held)
+
+    def _bind_position(self, db, intent, requested, approved, cancel_entry_id):
+        # Opening client IDs are already unique per account. Only the engine creates IDs.
+        if requested is None:
+            return None, 'pos:' + intent.client_order_id if intent.side is OrderSide.BUY else None
+        account, book = intent.account_id, intent.book_id
+        links = self._position_links(db, account, book)
+        links = {k: v for k, v in links.items() if v == requested}
+        positions = self._project_orders(db, account, book, links)
+        for pid, position in positions.items():
+            first = position.fills[0]
+            if not position.base_units or (first.bot_id, first.base) != (intent.bot_id, intent.base):
+                continue
+            if (first.quote, first.base_places, first.quote_places) != (
+                    intent.quote, intent.base_places, intent.quote_places):
+                return 'position_not_open', None
+            if intent.side is OrderSide.BUY:
+                return 'position_add_disabled', None
+            pending = 0
+            pending_entry = None
+            for client in links:
+                receipt = self._receipt(db, account, book, client)
+                if receipt.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+                    if self._intent(self._order_row(db, account, book, client)).side is OrderSide.BUY:
+                        pending_entry = client
+                    else:
+                        pending += receipt.remaining_units
+            if cancel_entry_id != pending_entry:
+                return ('position_entry_pending' if cancel_entry_id is None else 'position_entry_mismatch'), None
+            if pending + (approved or intent.base_units) > position.base_units:
+                return 'position_quantity_exceeded', None
+            return None, pid
+        return 'position_not_open', None
+
     def submit_order(self, intent, *, scope=None, profile=None, risk=None, decision=None, refs=None,
                      manual_override=False, would_have=None, fee_profile=None, quote_cap_units=None,
-                     trading_state=None, marks=(), mark_max_age_us=None, ceiling_ack=False):
+                     trading_state=None, marks=(), mark_max_age_us=None, ceiling_ack=False, position_id=None,
+                     cancel_entry_id=None):
         """Accept (reserving through a PB-03 hold) or durably reject one paper order.
 
         EX-04 admission, inside one BEGIN IMMEDIATE under the profile's policy lock:
@@ -213,6 +342,9 @@ class OrderEngine:
             raise ValueError('invalid trading state')
         if type(ceiling_ack) is not bool:
             raise ValueError('invalid ceiling acknowledgement')
+        if cancel_entry_id is not None and (intent.side is not OrderSide.SELL
+                                            or not valid_id(position_id) or not valid_id(cancel_entry_id)):
+            raise ValueError('entry cancellation requires a linked sell')
         marks = tuple(marks)
         if not all(isinstance(m, Mark) for m in marks) or \
                 len({(m.base, m.quote) for m in marks}) != len(marks):
@@ -239,7 +371,10 @@ class OrderEngine:
             previous = db.execute('SELECT book,payload,binding FROM orders WHERE account=? AND client=?',
                                   (account, client)).fetchone()
             if previous is not None:
-                if previous[:2] != (book, intent.payload()):
+                prior = json.loads(previous[1])
+                if (previous[0] != book or prior[:17] != json.loads(intent.payload())
+                        or self._position_binding(previous[1])[0] != position_id
+                        or (prior[17].get('cancel_entry') if len(prior) > 17 else None) != cancel_entry_id):
                     raise ValueError('command ID conflict')
                 stored = db.execute('SELECT binding FROM order_admissions WHERE account=? AND client=?',
                                     (account, client)).fetchone()
@@ -253,8 +388,26 @@ class OrderEngine:
                                  would_have, fee_profile, quote_cap_units, trading_state, processed,
                                  marks, mark_max_age_us, ceiling_ack)
             reason, approved, ceiling, reservation, allowance = result[:5]
+            if position_id is not None and not valid_id(position_id):
+                raise ValueError('invalid position ID')
+            assigned = None
+            if reason is None:
+                reason, assigned = self._bind_position(db, intent, position_id, approved, cancel_entry_id)
+            if reason is None and (intent.side is OrderSide.BUY or assigned is None):
+                asset, _, units = reservation
+                if units > self._unallocated_units(db, journal, account, book, intent.bot_id, asset):
+                    reason, assigned = 'position_required', None
+            if reason is None and cancel_entry_id is not None:
+                # Admission and linkage succeeded. The cancellation and new hold must commit together.
+                self._close_in(db, account, book, cancel_entry_id, 'cancelled', client + '#cancel-entry',
+                               'linked_reduction', json.dumps(['linked_reduction', client]), received)
+                journal = self._order_journal(db, account, book, (client, hold_command))
+                processed = self._clock.wall()
+            # Append to the immutable intent snapshot, never rewrite pre-attribution orders.
+            payload = json.loads(intent.payload())
+            payload.append({'requested': position_id, 'position': assigned, 'cancel_entry': cancel_entry_id})
             db.execute('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
-                account, book, client, intent.bot_id, intent.initiator.value, intent.payload(), bound,
+                account, book, client, intent.bot_id, intent.initiator.value, json.dumps(payload), bound,
                 intent.side.value, intent.base, intent.base_places, intent.quote, intent.quote_places,
                 str(approved if reason is None and approved is not None else intent.base_units),
                 intent.limit_price, intent.time_in_force.value,
@@ -439,7 +592,8 @@ class OrderEngine:
                 return done('fee_profile_mismatch')
             if intent.side is OrderSide.BUY:
                 principal = math.ceil(approved * intent.ratio())
-                fee = fee_estimate(fee_profile, Fraction(principal, 10**intent.quote_places), 'taker')
+                fee = fee_estimate(fee_profile, Fraction(principal, 10**intent.quote_places), 'taker',
+                                   base_quantity=Fraction(approved, 10**intent.base_places))
                 if fee.amount is None:
                     return done('fee_' + fee.reason)
                 if fee.currency is None:
@@ -827,8 +981,29 @@ class OrderEngine:
         if units > funding.free_units(journal, intent.bot_id, asset):
             raise ValueError('insufficient_free_units')
         funding.append_trade(db, journal, command, trade, received, processed)
+        if current.position_id and (intent.side is OrderSide.SELL or trade.fee_in(intent.base)):
+            # Replay inside the same transaction: a base-denominated fee can overdraw a position.
+            links = self._position_links(db, account_id, book_id)
+            linked = {k: v for k, v in links.items() if v == current.position_id}
+            after = self._project_orders(db, account_id, book_id, linked)[current.position_id]
+            if intent.side is OrderSide.SELL and trade.fee_in(intent.base):
+                # The new remainder hold does not exist yet. Count it directly, plus
+                # other outstanding reductions; account-wide free units are not enough.
+                pending = remaining
+                for other in linked:
+                    if other == client_order_id:
+                        continue
+                    receipt = self._receipt(db, account_id, book_id, other)
+                    if receipt.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+                        pending += receipt.remaining_units
+                if pending > after.base_units:
+                    raise ValueError('position_quantity_exceeded')
         if remaining:
             self._hold(db, journal, intent, remaining, hold_command, received, processed)
+        if intent.side is OrderSide.BUY or current.position_id is None:
+            # A fee or re-hold can consume more than the initial reservation.
+            if self._unallocated_units(db, journal, account_id, book_id, intent.bot_id, asset) < 0:
+                raise ValueError('position_required')
         return self._receipt(db, account_id, book_id, client_order_id)
 
     def _close_in(self, db, account_id, book_id, client_order_id, kind, command, reason, bound, received):
