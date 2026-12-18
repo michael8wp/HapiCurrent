@@ -23,3 +23,19 @@
 .review-workspace pre{white-space:pre-wrap;background:var(--bg);padding:14px}
 .review-workspace [role=status]{scroll-margin-top:84px}
 @media(max-width:620px){.review-workspace [aria-pressed]{display:none}}
+.help-article,.info-note,.help-card{background:var(--panel-2);color:var(--text);padding:18px;border-radius:12px;border:1px solid var(--line);line-height:1.55;overflow-wrap:anywhere;font-size:15px;font-weight:400}
+.help-article,.info-note{box-shadow:0 12px 45px #0009;max-width:calc(100vw - 24px)}
+.info-note{inset:auto;margin:0;width:320px;max-height:90dvh;overflow:auto}
+.help-article{width:540px;max-height:85dvh}
+.help-article::backdrop{background:#030810ac}
+.help-article .help-card{border:0;padding:0}
+.help-results{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
+.help-card h3{margin:8px 0}
+.help-results a{color:var(--amber)}
+.history-pages{display:flex;flex-wrap:wrap;gap:6px}
+.history-pages button{border:1px solid var(--line);padding:8px;background:var(--bg);color:var(--text);cursor:pointer}
+.history-pages button:disabled{opacity:.5}
+.help-card button,.help-article button,.info-note .learn-more,.page-intro input[type=search]{font:inherit;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;cursor:pointer}
+.info-note .learn-more{display:block;color:var(--amber);margin-top:12px}
+button.info-toggle,.review-workspace button.info-toggle{font:18px system-ui;color:var(--amber);padding:0;min-width:28px;min-height:28px;background:transparent;border:0;cursor:pointer;vertical-align:middle}
+.verification summary{cursor:pointer;color:var(--amber);padding-block:10px}

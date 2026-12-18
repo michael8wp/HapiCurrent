@@ -635,6 +635,15 @@ class OrderLifecycleTests(unittest.TestCase):
         self.assertEqual(draft['statement']['proposal'], 'Investigate inventory discrepancy')
         self.assertEqual(draft['statement']['reviewer']['fingerprint'], 'simulated:paper-reviewer:v1')
         self.assertEqual(before, self.store.inventory_audit(*book))
+        restarted = create_app(books=self.store, selected_book=book, inventory_review=True)
+        other = TestClient(restarted, base_url='http://127.0.0.1', client=('127.0.0.1', 5000))
+        self.assertEqual(other.post(url + '/preview', json=body).status_code, 409)
+        self.store.open(opening().model_copy(update={'account_id': 'second', 'command_id': 'open-second'}))
+        app.state.selected_book = ('second', 'main')
+        self.assertEqual(preview().status_code, 409)
+        second = client.get(url).json()
+        self.assertEqual((second['account'], second['rows']), ('second', []))
+        app.state.selected_book = book
         app.state.inventory_review = False
         self.assertEqual(preview().status_code, 403)
 

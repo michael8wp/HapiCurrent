@@ -1,3 +1,4 @@
+import { explain } from "../help/index.js";
 import { openWorkspace } from "../review/workspace.js";
 
 // A point-in-time paper audit, never an order permission or a live balance.
@@ -34,6 +35,36 @@ function quantity(units, places) {
     return sign + digits.slice(0, -places) + (fraction ? "." + fraction : "");
 }
 
+// Bound DOM work without dropping records or rounding sequence strings.
+function evidenceList(parent, label, entries, format) {
+    if (!entries.length) return;
+    const size = 25;
+    const last = Math.floor((entries.length - 1) / size);
+    const heading = text(parent, "h4", label);
+    const pages = text(parent, "div", "", "history-pages");
+    const list = text(parent, "div", "");
+    let page = 0;
+    function show(index) {
+        page = index;
+        const start = page * size;
+        heading.textContent = `${label} · ${start + 1}–${Math.min(start + size, entries.length)} of ${entries.length}`;
+        list.replaceChildren();
+        for (const item of entries.slice(start, start + size)) text(list, "p", format(item));
+        for (const button of pages.children) button.disabled = button.destination() === page;
+    }
+    if (last) {
+        for (const [name, destination] of [["First", () => 0], ["Previous", () => page - 1],
+            ["Next", () => page + 1], ["Last", () => last]]) {
+            const button = text(pages, "button", name);
+            button.type = "button";
+            button.destination = () => Math.min(last, Math.max(0, destination()));
+            button.onclick = () => show(button.destination());
+            if (name === "Last") button.dataset.last = "";
+        }
+    }
+    show(0);
+}
+
 function showRow(parent, row) {
     const card = text(parent, "article", "", "review-card");
     const owner = row.bot === null ? "Parent" : `Bot · ${row.bot}`;
@@ -43,24 +74,29 @@ function showRow(parent, row) {
         tracked: "Managed", held: "Linked sell holds", free: "Ledger free", unallocated: "Unallocated",
         overcommitted: "Overcommitted"})) {
         const item = text(metrics, "div", "");
-        text(item, "dt", label);
+        const term = text(item, "dt", label);
+        if (key === "unallocated") explain(term, "unallocated");
+        if (key === "current_shortage") explain(term, "shortfall");
         text(item, "dd", quantity(row[key], row.places));
     }
     if (row.intervals.length) {
         const history = text(card, "details", "");
         text(history, "summary", "Review journal history");
-        for (const [start, end] of row.intervals)
-            text(history, "p", `Breach at #${start} · ${end === null ? "still open" : `covered at #${end}, not resolved`}`);
-        text(history, "p", `Candidate positions (not proof of ownership): ${row.candidates.join(", ") || "Unknown"}`);
+        history.ontoggle = () => {
+            if (!history.open || history.querySelector(".history-pages")) return;
+            evidenceList(history, "Coverage gaps", row.intervals, ([start, end]) =>
+                `Breach at #${start} · ${end === null ? "still open" : `covered at #${end}, not resolved`}`);
+            evidenceList(history, "Candidate positions (not proof of ownership)", row.candidates, id => id);
+        };
         text(history, "p", "Any proposed intervention would be an unsigned draft. No changes can be made here.");
     }
 }
 
-function investigate(root, data, signal) {
+function investigate(root, data, signal, expire) {
     text(root, "p", `PAPER · ${data.account} / ${data.book} · ${labels[data.status]}`, "review-alert");
     text(root, "p", `Whole book · Journal #${data.through_sequence ?? "unknown"}`);
     for (const gap of data.gaps) text(root, "p", gap);
-    if (data.legacy_orders.length) text(root, "p", `Unattributed orders: ${data.legacy_orders.join(", ")}`);
+    evidenceList(root, "Unattributed orders", data.legacy_orders, id => id);
     for (const row of data.rows) showRow(root, row);
     if (data.gaps.length) {
         text(root, "p", "Evidence incomplete. Preview unavailable.");
@@ -71,8 +107,9 @@ function investigate(root, data, signal) {
         <p>Preview only. No reassignment, override or submission. Closing discards the note.</p>
         <label>Reason for investigation<textarea required maxlength="1000" autocomplete="off"></textarea></label>
         <button>Preview unsigned draft</button>`;
+    explain(form.querySelector("h3"), "preview");
     const input = form.querySelector("textarea");
-    const button = form.querySelector("button");
+    const button = form.querySelector(":scope > button");
     const output = text(root, "div", "");
     output.setAttribute("role", "status");
     input.oninput = () => output.replaceChildren();
@@ -87,20 +124,29 @@ function investigate(root, data, signal) {
                 method: "POST", signal, cache: "no-store", headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({snapshot: data.snapshot, reason}),
             });
-            if (!res.ok) throw new Error();
+            if (signal.aborted) return;
+            if (!res.ok) return expire(res.status);
             const draft = await res.json();
             if (signal.aborted) return;
             if (draft.state !== "unsigned_draft" || draft.attestation.kind !== "simulated" || draft.attestation.signature !== null) throw new Error();
             output.replaceChildren();
-            text(output, "h3", "Unsigned development draft", "review-alert");
-            text(output, "p", `Simulated reviewer: ${draft.statement.reviewer.fingerprint}`);
-            text(output, "p", "No signature. Nothing saved or applied.");
-            text(output, "p", `Statement SHA-256: ${draft.statement_sha256}`);
-            text(output, "pre", JSON.stringify(draft.statement, null, 2));
+            const statement = draft.statement;
+            text(output, "h3", "Unsigned preview · simulated reviewer", "review-alert");
+            text(output, "p", `Investigation only · ${data.account} / ${data.book}`);
+            text(output, "p", `Your reason: ${statement.reason}`);
+            text(output, "p", "Nothing saved or applied. No signature, transfer or change of ownership.");
+            const details = text(output, "details", "", "verification");
+            text(details, "summary", "Security and evidence details");
+            details.ontoggle = () => {
+                if (!details.open || details.childElementCount > 1) return;
+                explain(text(details, "p", `Reviewer: ${statement.reviewer.fingerprint}`), "identity");
+                explain(text(details, "p", `Statement SHA-256: ${draft.statement_sha256}`), "digest");
+                text(details, "pre", JSON.stringify(statement, null, 2));
+            };
             output.scrollIntoView({block: "start"});
             input.disabled = button.disabled = false;
         } catch {
-            if (!signal.aborted) output.textContent = "Preview unavailable. Close and refresh the evidence.";
+            if (!signal.aborted) expire();
         }
     };
 }
@@ -138,17 +184,18 @@ export function mountReview(signal) {
                 const note = data.status === "restored_unresolved"
                     ? "Balance restored. Management authority still needs review."
                     : "Review required. No inventory has been reassigned.";
-                text(content, "p", note, "review-alert");
+                const warning = text(content, "p", note, "review-alert");
+                explain(warning, data.gaps.length ? "stale" : "authority");
                 const open = text(content, "button", "Investigate book");
                 open.id = "open-review";
                 open.onclick = () => {
                     view = new AbortController();
-                    openWorkspace("Inventory review", (root, life) => investigate(root, data, life),
+                    openWorkspace("Inventory review", (root, life) => investigate(root, data, life, expire),
                         AbortSignal.any([signal, view.signal]));
                 };
             }
             for (const gap of data.gaps) text(content, "p", gap);
-            if (data.legacy_orders.length) text(content, "p", `Unattributed legacy orders: ${data.legacy_orders.join(", ")}`);
+            evidenceList(content, "Unattributed legacy orders", data.legacy_orders, id => id);
             for (const row of data.rows) showRow(content, row);
             if (data.rows.length) text(content, "p", "Linked positions only. Ledger free includes managed units. Do not add these columns together.", "domain-note");
         } catch {
@@ -157,13 +204,15 @@ export function mountReview(signal) {
             if (id === generation) button.disabled = false;
         }
     }
-    document.addEventListener("visibilitychange", () => {
-        if (document.hidden) {
-            generation++;
-            button.disabled = false;
-            state("Stale", "stale", "Refresh after returning to this tab.");
-        }
-    }, {signal});
+    function expire(status) {
+        generation++;
+        button.disabled = false;
+        if (status === 403) return state("Restricted", "empty", "Local review access is no longer available.");
+        state("Stale", "stale", "Refresh to check the current book and evidence. Any unsaved note was discarded.");
+        explain(content.querySelector("p"), "stale");
+    }
+    document.addEventListener("visibilitychange", () => { if (document.hidden) expire(); }, {signal});
+    window.addEventListener("pagehide", () => expire(), {signal});
     button.addEventListener("click", load, {signal});
-    return load();
+    return document.hidden ? expire() : load();
 }
