@@ -32,7 +32,8 @@ class LegacyArchiveTests(unittest.TestCase):
 
         api_routes = [route for route in app.routes if isinstance(route, APIRoute)]
         self.assertTrue(api_routes)
-        evaluation_routes = {"/api/v1/risk/evaluate", "/api/v1/strategy/evaluate"}
+        evaluation_routes = {"/api/v1/risk/evaluate", "/api/v1/strategy/evaluate",
+                             "/api/v1/inventory/paper/preview"}
         for route in api_routes:
             with self.subTest(path=route.path):
                 allowed_methods = {"POST"} if route.path in evaluation_routes else {"GET", "HEAD", "OPTIONS"}

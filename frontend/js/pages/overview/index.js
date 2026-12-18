@@ -1,3 +1,5 @@
+import { mountReview, reviewPanel } from "./inventory.js";
+
 const currencyFormatters = new Map();
 let controller = null;
 function formatAmount(value, currency = "USD") {
@@ -43,22 +45,24 @@ function showPortfolio(payload) {
 }
 export function render(root) {
     root.innerHTML = `<div class="page-intro"><p class="eyebrow">PAPER WORKSPACE</p><h2>Trading workspace</h2><p class="muted">Read-only portfolio status and public market tools. No order execution is available.</p></div>
-        <section class="panel domain-panel" aria-labelledby="overview-paper-title"><div class="panel-heading"><div><p class="eyebrow">PORTFOLIO</p><h3 id="overview-paper-title">Paper portfolio</h3></div><span id="overview-paper-status" class="status-tag" role="status" aria-live="polite" data-state="loading">Loading</span></div>
-            <div class="metric-grid domain-metrics"><article class="metric-card"><span>Paper value</span><strong id="overview-paper-equity">Loading…</strong><small>Only from configured paper snapshot</small></article><article class="metric-card"><span>Open positions</span><strong id="overview-paper-positions">Loading…</strong><small>No simulated fills are generated</small></article><article class="metric-card"><span>Snapshot time</span><strong id="overview-paper-asof">Loading…</strong><small>Source timestamp; freshness is not inferred</small></article></div>
+        ${reviewPanel}
+        <section class="panel domain-panel" aria-labelledby="overview-paper-title"><div class="panel-heading"><div><p class="eyebrow">PORTFOLIO</p><h3 id="overview-paper-title">Paper portfolio · opening snapshot</h3></div><span id="overview-paper-status" class="status-tag" role="status" aria-live="polite" data-state="loading">Loading</span></div>
+            <div class="metric-grid domain-metrics"><article class="metric-card"><span>Paper value</span><strong id="overview-paper-equity">Loading…</strong><small>Only from configured paper snapshot</small></article><article class="metric-card"><span>Opening positions</span><strong id="overview-paper-positions">Loading…</strong><small>Excludes subsequent fills</small></article><article class="metric-card"><span>Snapshot time</span><strong id="overview-paper-asof">Loading…</strong><small>Source timestamp; freshness is not inferred</small></article></div>
             <p id="overview-paper-details" class="domain-note" aria-live="polite">Reading the paper portfolio API…</p></section>
         <div class="panel-grid domain-lower-grid"><article class="panel"><div class="panel-heading"><div><p class="eyebrow">MARKET DATA</p><h3>Public markets</h3></div><span class="status-tag">Read-only</span></div><p class="muted">Coinbase public candles and the scoped ticker are available in Markets.</p><a class="text-link" href="#/markets">Open Markets</a></article>
             <article class="panel"><div class="panel-heading"><div><p class="eyebrow">AUTOMATION</p><h3>Bot activity</h3></div><span class="status-tag">Not connected</span></div><p class="muted">No bot service or activity history is configured.</p></article></div>`;
 }
 export async function mount() {
     controller = new AbortController();
+    const {signal} = controller;
+    void mountReview(signal);
     try {
-        const response = await fetch("/api/v1/portfolio/paper", { signal: controller.signal });
+        const response = await fetch("/api/v1/portfolio/paper", { signal });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.detail?.code || `HTTP ${response.status}`);
-        if (!controller.signal.aborted) showPortfolio(payload);
+        if (!signal.aborted) showPortfolio(payload);
     } catch (error) {
-        if (error.name !== "AbortError" && !controller?.signal.aborted) showError(error.message);
+        if (error.name !== "AbortError" && !signal.aborted) showError(error.message);
     }
 }
 export function unmount() { controller?.abort(); controller = null; }
-

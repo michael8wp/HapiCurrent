@@ -317,6 +317,394 @@ class OrderLifecycleTests(unittest.TestCase):
         self.assertEqual(self.connect().order('parent', 'main', 'entry').state, OrderState.PARTIALLY_FILLED)
         self.assertEqual(self.submit(sell, position_id=pid, cancel_entry_id='entry').state, OrderState.OPEN)
 
+    def test_unlinked_inventory_is_separate_from_a_tracked_position(self):
+        from backend.performance import TradeFill
+        from backend.holds import ParentHoldRequest
+        book = ('parent', 'main')
+        standalone = TradeFill(*book, None, 'manual', 'buy', 'BTC', 8, CENT, 'USD', 2,
+                               9000, 0, 'USD', Instant(1000))
+        self.store.record_trade(standalone, command_id='outside', selected_book=book)
+        pid = self.submit(self.intent('entry', bot=None, initiator=MANUAL)).position_id
+        self.fill('entry', 'bought', CENT, 9500)
+        def sell(client, units, **kw):
+            return self.submit(self.intent(client, side='sell', units=units, bot=None, initiator=MANUAL), **kw)
+        self.assertEqual(sell('reduce', CENT // 2, position_id=pid).state, OrderState.OPEN)
+        self.assertEqual(sell('too-many', CENT + 1).reason, 'position_required')
+        self.assertEqual(sell('unlinked', CENT).state, OrderState.OPEN)
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.parent_hold(ParentHoldRequest(*book, 'BTC', 8, 1), command_id='borrow',
+                                   selected_book=book, initiator=MANUAL)
+        self.fill('reduce', 'linked-fill', CENT // 2, 5000)
+        self.fill('unlinked', 'outside-fill', CENT, 10000)
+        self.assertEqual(self.connect().order_positions(*book)[pid].base_units, CENT // 2)
+
+    def test_direct_trade_cannot_consume_tracked_units(self):
+        from backend.performance import TradeFill
+        self.submit(self.intent('entry'))
+        self.fill('entry', 'bought', CENT, 9500)
+        trade = TradeFill('parent', 'main', 'bot', 'outside', 'sell', 'BTC', 8, CENT,
+                          'USD', 2, 10000, 0, 'USD', Instant(1200))
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.record_trade(trade, command_id='outside', selected_book=('parent', 'main'))
+
+    def test_bot_hold_and_return_cannot_take_position_inventory(self):
+        from backend.holds import HoldRequest
+        from backend.manual_funding import ReturnRequest
+        book = ('parent', 'main')
+        self.submit(self.intent('entry'))
+        self.fill('entry', 'bought', CENT, 9500)
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.hold(HoldRequest(*book, 'bot', 'BTC', 8, 1), command_id='extra-hold',
+                            selected_book=book, scope=self.scope, profile=self.profile, action=self.sell)
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.return_to_parent(ReturnRequest(*book, 'bot', 'BTC', 8, 1), command_id='extra-return',
+                                        selected_book=book, scope=self.scope, initiator=MANUAL)
+
+    def test_unlinked_sell_fee_cannot_spill_into_tracked_inventory(self):
+        from backend.performance import TradeFill
+        book = ('parent', 'main')
+        trade = TradeFill(*book, None, 'loose', 'buy', 'BTC', 8, CENT, 'USD', 2, 9000, 0, 'USD', Instant(1000))
+        self.store.record_trade(trade, command_id='loose-buy', selected_book=book)
+        self.submit(self.intent('sell', side='sell', bot=None, initiator=MANUAL))
+        pid = self.submit(self.intent('entry', bot=None, initiator=MANUAL)).position_id
+        self.fill('entry', 'bought', CENT, 9500)
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.fill_order(*book, 'sell', OrderFill('fee', CENT, 10000, 1, 'BTC', Instant(1200)),
+                                  command_id='sale')
+        self.assertEqual(self.connect().order(*book, 'sell').state, OrderState.OPEN)
+        self.fill('sell', 'sale', CENT, 10000, fee=1)
+        self.assertEqual(self.store.order_positions(*book)[pid].base_units, CENT)
+
+    def test_inventory_audit_remembers_replenished_legacy_shortage(self):
+        from backend import funding_journal
+        from backend.performance import TradeFill
+        book = ('parent', 'main')
+        pid = self.submit(self.intent('entry', bot=None, initiator=MANUAL)).position_id
+        self.fill('entry', 'bought', CENT, 9500)
+        # Reproduce a pre-guard spend through the real journal, not the guarded writer.
+        sale = TradeFill(*book, None, 'external', 'sell', 'BTC', 8, CENT, 'USD', 2,
+                         9500, 0, 'USD', Instant(1200))
+        with closing(self.store._connect()) as db, db:
+            now = self.clock.wall()
+            tx = funding_journal.append_trade(db, self.store._journal(db, book), 'legacy', sale, now, now)
+        row, = self.connect().inventory_audit(*book).rows
+        self.assertEqual((row.status, row.unallocated, row.first_breach),
+                         ('deficient', -CENT, tx.event.sequence))
+        buy = TradeFill(*book, None, 'replacement', 'buy', 'BTC', 8, CENT, 'USD', 2,
+                        9500, 0, 'USD', Instant(1100))
+        restored = self.store.record_trade(buy, command_id='restore', selected_book=book)
+        before = self.store.path.read_bytes()
+        report = self.store.inventory_audit(*book)
+        row, = report.rows
+        self.assertEqual((row.status, row.unallocated, row.peak_shortage, row.candidates),
+                         ('restored_unresolved', 0, CENT, (pid,)))
+        self.assertEqual(row.intervals, ((tx.event.sequence, restored.event.sequence),))
+        self.assertEqual(row.current_shortage, 0)
+        self.assertEqual(report, self.connect().inventory_audit(*book))
+        self.assertEqual(before, self.store.path.read_bytes())
+
+    def test_reconciliation_draft_binds_simulated_reviewer_without_posting(self):
+        import hashlib
+        book = ('parent', 'main')
+        self.submit(self.intent('old'))
+        self.fill('old', 'bought', CENT, 9500)
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_remove(payload, '$[17]') WHERE client='old'")
+        report = self.store.inventory_audit(*book)
+        before = self.store.path.read_bytes()
+        draft = self.store.preview_reconciliation(report, proposal='Leave unattributed',
+                                                  reason='Original owner unknown')
+        wire = draft.to_wire()
+        self.assertEqual(wire['attestation'], {'kind': 'simulated', 'signature': None})
+        self.assertEqual(wire['state'], 'unsigned_draft')
+        body = wire['statement']
+        self.assertEqual(body['reviewer']['fingerprint'], 'simulated:paper-reviewer:v1')
+        self.assertEqual(body['scope'], {'mode': 'paper', 'account': 'parent', 'book': 'main'})
+        self.assertEqual(body['evidence']['legacy_orders'], ['old'])
+        self.assertEqual(body['evidence']['through_sequence'], str(report.through_sequence))
+        self.assertEqual(body['prepared_at'], self.clock.wall().to_wire())
+        self.assertEqual(wire['statement_sha256'], hashlib.sha256(draft.statement_bytes).hexdigest())
+        body['reviewer']['fingerprint'] = 'forged'
+        self.assertNotEqual(body, draft.to_wire()['statement'])
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertEqual(self.store.inventory_audit(*book), report)
+
+    def test_reconciliation_draft_rejects_stale_review_and_untrusted_identity(self):
+        from dataclasses import replace
+        from backend import funding_journal
+        from backend.performance import TradeFill
+        book = ('parent', 'main')
+        self.submit(self.intent('entry', bot=None, initiator=MANUAL))
+        self.fill('entry', 'buy', CENT, 9500)
+        preview = self.store.preview_reconciliation
+        args = dict(proposal='Investigate', reason='Check custody')
+        clean = self.store.inventory_audit(*book)
+        with self.assertRaisesRegex(ValueError, 'review not required'):
+            preview(clean, **args)
+        sale = TradeFill(*book, None, 'external', 'sell', 'BTC', 8, CENT, 'USD', 2,
+                         9500, 0, 'USD', Instant(1200))
+        with closing(self.store._connect()) as db, db:
+            now = self.clock.wall()
+            funding_journal.append_trade(db, self.store._journal(db, book), 'legacy', sale, now, now)
+        reviewed = self.store.inventory_audit(*book)
+        draft = preview(reviewed, **args)
+        self.assertEqual(draft.to_wire()['statement']['evidence']['rows'][0]['tracked'], str(CENT))
+        self.assertEqual(draft.to_wire(), self.connect().preview_reconciliation(reviewed, **args).to_wire())
+        for change in (dict(proposal='Wait'), dict(reason='Other reason')):
+            self.assertNotEqual(draft.to_wire()['statement_sha256'],
+                                preview(reviewed, **(args | change)).to_wire()['statement_sha256'])
+        for change in (dict(reason='  '), dict(proposal=None)):
+            with self.assertRaises(ValueError):
+                preview(reviewed, **(args | change))
+        with self.assertRaises(TypeError):
+            preview(reviewed, fingerprint='trusted', **args)
+        with self.assertRaisesRegex(ValueError, 'stale review'):
+            preview(replace(reviewed, rows=()), **args)
+        buy = replace(sale, side='buy', execution_id='new')
+        self.store.record_trade(buy, command_id='replacement', selected_book=book)
+        with self.assertRaisesRegex(ValueError, 'stale review'):
+            preview(reviewed, **args)
+        restored = self.store.inventory_audit(*book)
+        self.assertEqual(restored.status, 'restored_unresolved')
+        self.assertNotEqual(draft.to_wire()['statement_sha256'],
+                            preview(restored, **args).to_wire()['statement_sha256'])
+
+    def test_inventory_audit_partial_sell_and_cancel_do_not_break_coverage(self):
+        book = ('parent', 'main')
+        pid = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'buy', CENT, 9500)
+        self.submit(self.intent('exit', side='sell'), position_id=pid)
+        self.fill('exit', 'part', CENT // 2, 5000)
+        report = self.store.inventory_audit(*book)
+        self.assertEqual(report.gaps, ())
+        row, = report.rows
+        self.assertEqual((row.bot, row.held, row.free, row.tracked, row.status),
+                         ('bot', CENT // 2, 0, CENT // 2, 'healthy'))
+        self.cancel('exit', 'release')
+        row, = self.connect().inventory_audit(*book).rows
+        self.assertEqual((row.held, row.free, row.status), (0, CENT // 2, 'healthy'))
+
+    def test_inventory_audit_incomplete_fill_group_is_indeterminate(self):
+        self.submit(self.intent('entry'))
+        self.fill('entry', 'part', CENT // 2, 4700)
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_order_events')
+            db.execute("UPDATE order_events SET execution='missing' WHERE kind='filled'")
+        report = self.store.inventory_audit('parent', 'main')
+        self.assertEqual(report.status, 'indeterminate')
+        self.assertTrue(report.gaps)
+        self.assertFalse(report.rows)
+
+    def test_inventory_audit_does_not_upgrade_old_schema(self):
+        path = self.root / 'old book.sqlite3'
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('PRAGMA user_version=8')
+        before = path.read_bytes()
+        report = SQLiteBooks.audit_file(path, 'parent', 'main')
+        self.assertEqual(report.status, 'indeterminate')
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_inventory_audit_sibling_cannot_mask_overcommitted_position(self):
+        first = self.submit(self.intent('first', units=CENT // 2)).position_id
+        self.fill('first', 'one', CENT // 2, 4700)
+        second = self.submit(self.intent('second')).position_id
+        self.fill('second', 'two', CENT, 9500)
+        self.submit(self.intent('exit', side='sell'), position_id=second)
+        # Simulate an old misattribution: aggregate holdings still cover the sale.
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_set(payload, '$[17].position', ?, "
+                       "'$[17].requested', ?) WHERE client='exit'", (first, first))
+        report = self.store.inventory_audit('parent', 'main')
+        self.assertEqual(report.status, 'deficient')
+        row, = report.rows
+        self.assertEqual((row.unallocated, row.overcommitted, row.candidates),
+                         (0, CENT // 2, (first,)))
+        self.cancel('exit', 'cancel')
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'restored_unresolved')
+
+    def test_inventory_audit_missing_modern_buy_binding_is_not_a_legacy_order(self):
+        self.submit(self.intent('entry'))
+        self.fill('entry', 'buy', CENT, 9500)
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_set(payload, '$[17].position', NULL)")
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'indeterminate')
+
+    def test_inventory_audit_orphan_events_and_orphan_order_holds(self):
+        self.submit(self.intent('entry'))
+        self.fill('entry', 'buy', CENT, 9500)
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('DROP TRIGGER prevent_DELETE_orders')
+            db.execute('DELETE FROM orders')
+        report = self.store.inventory_audit('parent', 'main')
+        self.assertEqual(report.status, 'indeterminate')
+        self.assertIn('orphan event', report.gaps[0])
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('DROP TRIGGER prevent_DELETE_order_events')
+            db.execute('DELETE FROM order_events')
+        self.assertIn('orphan order movement', self.store.inventory_audit('parent', 'main').gaps[0])
+
+    def test_inventory_audit_requires_both_halves_of_linked_cancel(self):
+        pid = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'partial', CENT // 2, 4500)
+        self.submit(self.intent('protect', side='sell', units=CENT // 2),
+                    position_id=pid, cancel_entry_id='entry')
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'healthy')
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_set(payload, '$[17].cancel_entry', NULL) "
+                       "WHERE client='protect'")
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'indeterminate')
+
+    def test_inventory_audit_rejects_cross_owner_claim_even_if_totals_fit(self):
+        parent = self.submit(self.intent('parent-buy', bot=None, initiator=MANUAL)).position_id
+        self.fill('parent-buy', 'parent-fill', CENT, 9500)
+        bot = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'buy', CENT, 9500)
+        self.submit(self.intent('exit', side='sell'), position_id=bot)
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_set(payload, '$[17].position', ?, "
+                       "'$[17].requested', ?) WHERE client='exit'", (parent, parent))
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'indeterminate')
+
+    def test_inventory_audit_mixed_legacy_and_managed_fills_are_visible(self):
+        for client in ('old', 'new'):
+            self.submit(self.intent(client, bot=None, initiator=MANUAL))
+            self.fill(client, 'buy-' + client, CENT, 9500)
+        with closing(self.store._connect()) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_orders')
+            db.execute("UPDATE orders SET payload=json_remove(payload, '$[17]') WHERE client='old'")
+        report = self.connect().inventory_audit('parent', 'main')
+        self.assertEqual(report.status, 'partial_history')
+        self.assertEqual(report.legacy_orders, ('old',))
+        row, = report.rows
+        self.assertEqual((row.tracked, row.free, row.unallocated), (CENT, 2 * CENT, CENT))
+        self.assertTrue(report.needs_review)
+
+    def test_inventory_audit_review_separates_simultaneous_owner_shortages(self):
+        from backend import funding_journal
+        from backend.performance import TradeFill
+        book = ('parent', 'main')
+        for label, owner, actor in [('a', None, MANUAL), ('b', 'bot', BOT)]:
+            self.submit(self.intent(label, bot=owner, initiator=actor))
+            self.fill(label, 'buy-' + label, CENT, 9500)
+            trade = TradeFill(*book, owner, 'sale-' + label, 'sell', 'BTC', 8, CENT, 'USD', 2,
+                              9700, 0, 'USD', Instant(1200))
+            with closing(self.store._connect()) as db, db:
+                now = self.clock.wall()
+                funding_journal.append_trade(db, self.store._journal(db, book), 'old-' + label, trade, now, now)
+        report = self.connect().inventory_audit(*book)
+        self.assertTrue(report.needs_review)
+        self.assertEqual({(r.bot, r.asset, r.candidates, r.current_shortage) for r in report.rows},
+                         {(None, 'BTC', ('pos:a',), CENT), ('bot', 'BTC', ('pos:b',), CENT)})
+        self.assertEqual(report.through_sequence, max(r.first_breach for r in report.rows))
+
+    def test_inventory_review_preview_only_for_current_local_evidence(self):
+        from fastapi.testclient import TestClient
+        from run import create_app
+        from backend import funding_journal
+        from backend.performance import TradeFill
+        book = ('parent', 'main')
+        app = create_app(books=self.store, selected_book=book, inventory_review=True)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000))
+        url = '/api/v1/inventory/paper'
+        def preview(**extra):
+            return client.post(url + '/preview', json={**body, **extra})
+        self.submit(self.intent('entry', bot=None, initiator=MANUAL))
+        self.fill('entry', 'buy', CENT, 9500)
+        body = {'snapshot': client.get(url).json()['snapshot'], 'reason': 'Check source of sale'}
+        self.assertEqual(preview().status_code, 409)
+        sale = TradeFill(*book, None, 'external', 'sell', 'BTC', 8, CENT, 'USD', 2, 9500, 0, 'USD', Instant(1200))
+        with closing(self.store._connect()) as db, db:
+            now = self.clock.wall()
+            funding_journal.append_trade(db, self.store._journal(db, book), 'legacy', sale, now, now)
+        self.assertEqual(preview().status_code, 409)
+        body['snapshot'] = client.get(url).json()['snapshot']
+        before = self.store.inventory_audit(*book)
+        for extra in ({'proposal': 'override'}, {'reviewer': 'owner'}, {'reason': ' '}, {'book': 'other'}):
+            self.assertEqual(preview(**extra).status_code, 422)
+        result = preview()
+        self.assertEqual(result.headers['cache-control'], 'no-store')
+        draft = result.json()
+        self.assertEqual(draft['state'], 'unsigned_draft')
+        self.assertIsNone(draft['attestation']['signature'])
+        self.assertEqual(draft['statement']['proposal'], 'Investigate inventory discrepancy')
+        self.assertEqual(draft['statement']['reviewer']['fingerprint'], 'simulated:paper-reviewer:v1')
+        self.assertEqual(before, self.store.inventory_audit(*book))
+        app.state.inventory_review = False
+        self.assertEqual(preview().status_code, 403)
+
+    def test_inventory_review_reads_only_explicit_local_selected_snapshot(self):
+        from fastapi.testclient import TestClient
+        from run import create_app
+        url = '/api/v1/inventory/paper'
+        def local(app):
+            return TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000))
+
+        self.assertEqual(local(create_app()).get(url).json()['status'], 'unselected')
+        self.assertEqual(local(create_app(books=self.store, selected_book=('parent', 'main'))).get(url).status_code, 403)
+        app = create_app(books=self.store, selected_book=('parent', 'main'), inventory_review=True)
+        self.assertEqual(TestClient(app).get(url).status_code, 403)
+        client = local(app)
+        self.assertEqual(client.get(url + '?book=other').status_code, 400)
+        for verb in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            self.assertEqual(client.request(verb, url).status_code, 405)
+        self.assertEqual(client.get(url).json()['status'], 'no_linked_inventory')
+        pid = self.submit(self.intent('entry')).position_id
+        self.fill('entry', 'buy', CENT, 9500)
+        self.submit(self.intent('sell', side='sell', units=CENT // 2), position_id=pid)
+        before = self.store.path.read_bytes()
+        response = client.get(url)
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+        body = response.json()
+        self.assertEqual((body['status'], body['account'], body['book']), ('healthy', 'parent', 'main'))
+        self.assertIsInstance(body['through_sequence'], str)
+        row, = body['rows']
+        self.assertEqual((row['bot'], row['asset'], row['places'], row['tracked'], row['held'],
+                          row['free'], row['unallocated']), ('bot', 'BTC', 8, str(CENT), str(CENT // 2),
+                                                            str(CENT // 2), '0'))
+        self.assertEqual(before, self.store.path.read_bytes())
+        self.assertEqual(local(create_app()).get(url).json()['status'], 'unselected')
+
+    def test_inventory_review_discards_changed_selection_and_masks_read_errors(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from run import create_app
+        url = '/api/v1/inventory/paper'
+        app = create_app(books=self.store, selected_book=('parent', 'main'), inventory_review=True)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000))
+        for headers in ({'Host': 'external.example'}, {'X-Forwarded-For': '127.0.0.1'},
+                        {'Sec-Fetch-Site': 'cross-site'}):
+            self.assertEqual(client.get(url, headers=headers).status_code, 403)
+        real = self.store.inventory_audit
+
+        def switch(*book):
+            result = real(*book)
+            app.state.selected_book = ('other', 'changed')
+            return result
+
+        with patch.object(self.store, 'inventory_audit', side_effect=switch):
+            result = client.get(url)
+            self.assertEqual(result.status_code, 409)
+            self.assertNotIn('parent', result.text)
+        with patch.object(self.store, 'inventory_audit', side_effect=sqlite3.OperationalError('private path')):
+            result = client.get(url)
+            self.assertEqual(result.status_code, 503)
+            self.assertNotIn('private path', result.text)
+
+    def test_parent_cannot_allocate_tracked_inventory_to_bot(self):
+        self.submit(self.intent('entry', bot=None, initiator=MANUAL))
+        self.fill('entry', 'bought', CENT, 9500)
+        action = Action('asset', 'BTC', 'allocate')
+        profile = PaperProfile(self.scope, {action}, {action}, {action: Grant(True, Instant(10), Instant(10**9))})
+        with self.assertRaisesRegex(ValueError, 'position_required'):
+            self.store.fund(FundingRequest('parent', 'main', 'bot', 'BTC', 8, 1), command_id='extra-fund',
+                            selected_book=('parent', 'main'), scope=self.scope, profile=profile, initiator=MANUAL)
+
     def test_durable_position_before_fill_and_restart_without_mapping(self):
         first = self.submit(self.intent('entry'))
         pid = first.position_id

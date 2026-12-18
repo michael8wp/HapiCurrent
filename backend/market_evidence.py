@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
+from math import ceil
 
 from backend.exchange_evidence import CB, KR, _MARKETS, Evidence
 from backend.orders import OrderSide, provably_before
@@ -501,8 +502,8 @@ class FeeEstimate:
     reason: str | None
 
 
-def fee_estimate(profile: VenueProfile, notional, liquidity: str | None) -> FeeEstimate:
-    """Fee on an already depth-walked notional. Unknown liquidity is never assumed to be taker."""
+def fee_estimate(profile: VenueProfile, notional, liquidity: str | None, *, base_quantity=None) -> FeeEstimate:
+    """Spot percentage in the charged asset. Quantities are whole-asset fractions, not atoms."""
     if type(notional) not in (int, Fraction):
         raise TypeError("exact notional required")
     if notional < 0:
@@ -519,7 +520,37 @@ def fee_estimate(profile: VenueProfile, notional, liquidity: str | None) -> FeeE
         return missing("unknown_tier")
     tier = next(t for t in profile.tiers if t.name == profile.tier)
     rate = exact(tier.maker_rate if liquidity == "maker" else tier.taker_rate)
+    if profile.fee_currency == profile.base:
+        if base_quantity is None:
+            return missing("base_quantity_required")
+        if type(base_quantity) not in (int, Fraction) or base_quantity < 0:
+            raise ValueError("exact nonnegative base quantity required")
+        return FeeEstimate(Fraction(base_quantity) * rate, profile.base, profile.rate_quality, None)
     return FeeEstimate(Fraction(notional) * rate, profile.fee_currency, profile.rate_quality, None)
+
+
+def base_sell_fee_bound(profile: VenueProfile, base_units: int, *, max_charges: int) -> int:
+    """Upper bound in base atoms, not a reservation or a claim about venue rates.
+
+    Only for fixed-profile percentage fees rounded up once per nonempty fill.
+    The caller must enforce the charge count; a minimum order is not a minimum fill.
+    """
+    if any(type(n) is not int or n <= 0 for n in (base_units, max_charges)):
+        raise ValueError('positive base units and charge bound required')
+    if profile.fee_currency != profile.base:
+        raise ValueError('base fee schedule required')
+    rates = []
+    for role in ('maker', 'taker'):
+        unit = fee_estimate(profile, 0, role, base_quantity=1)
+        if unit.amount is None:
+            raise ValueError(unit.reason)
+        rates.append(unit.amount)
+    worst = max(rates)
+    if not worst:
+        return 0
+    # Summing n ceilings adds at most n-1 atoms over one ceiling. Rates < 1
+    # also cap each rounded fee at the corresponding executed base units.
+    return min(base_units, ceil(base_units * worst) + max_charges - 1)
 
 
 def conformance(profile: VenueProfile, quantity, price) -> str | None:

@@ -94,6 +94,20 @@ def step(o, queue, trades, model=MODEL, now=LATER, **kw):
 
 
 class FillModelTests(unittest.TestCase):
+    def test_base_denomination_uses_executed_quantity_not_quote_notional(self):
+        prof = profile(fee_currency='BTC')
+        for side, price in [('buy', '100'), ('sell', '99')]:
+            with self.subTest(side=side):
+                fill = MODEL.evaluate(ctx(order(BTC // 2, price, side=side), prof=prof)).fill
+                assert fill is not None
+                self.assertEqual((fill.fee_asset, fill.fee_exact, fill.fee_units),
+                                 ('BTC', Fraction(450000), 450000))
+        resting = order(BTC, '99')
+        view = market(None, [trade(1, '99', '1.30000001')])
+        fill = MODEL.evaluate(ctx(resting, view, queue=anchored(resting, prof=prof), now=LATER, prof=prof)).fill
+        assert fill is not None
+        self.assertEqual((fill.fee_exact, fill.fee_units), (Fraction(30000001, 200), 150001))
+
     def test_marketable_limit_walks_visible_depth_within_its_limit(self):
         p = MODEL.evaluate(ctx(order(BTC, '100.5')))
         self.assertEqual((p.eligibility, p.residual, p.residual_units), (Eligibility.ELIGIBLE, Residual.REST, BTC // 2))
@@ -351,7 +365,7 @@ class FillModelTests(unittest.TestCase):
         p = MODEL.evaluate(ctx(order(BTC, '100.5'), risk=('risk-7', 'approved')))
         pv = p.provenance
         self.assertEqual((pv.model.model_id, pv.model.version, pv.model.authoritative, pv.model.seed),
-                         ('standard.conservative_queue', '1', True, None))
+                         ('standard.conservative_queue', '2', True, None))
         config = json.loads(pv.model.config)
         self.assertEqual((config['queue_ahead'], config['trade_through'], config['freshness']['rest_receipt_us']),
                          ('1', 'fill', {CB: 1_000_000, KR: 3_000_000}))
@@ -473,6 +487,16 @@ class FillStoreTests(unittest.TestCase):
     def count(self, table, where=''):
         with closing(sqlite3.connect(self.store.path)) as db:
             return db.execute(f'SELECT count(*) FROM {table} {where}').fetchone()[0]
+
+    def test_inventory_audit_simulated_partial_ioc_requires_matching_close(self):
+        self.submit('ioc', price='100', tif=IOC)
+        result = self.apply(MODEL.evaluate(self.context('ioc')), 'sim-part')
+        self.assertEqual((result.order.state, result.order.filled_units), (OrderState.CANCELLED, BTC // 2))
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'healthy')
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute('DROP TRIGGER prevent_UPDATE_order_events')
+            db.execute("UPDATE order_events SET binding='[]' WHERE kind='cancelled'")
+        self.assertEqual(self.store.inventory_audit('parent', 'main').status, 'indeterminate')
 
     def test_marketable_fill_persists_fee_provenance_and_consumed_liquidity(self):
         self.submit('o1')

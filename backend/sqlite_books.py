@@ -193,6 +193,38 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             db.execute('BEGIN')
             return funding.lots(self._journal(db, (account_id, book_id)), asset)
 
+    def preview_reconciliation(self, reviewed, *, proposal: str, reason: str):
+        """Prepare a paper-only draft; never accept a signer or a client-supplied proof."""
+        from backend.reconciliation import PaperReviewDraft
+        from backend.inventory_audit import InventoryAudit
+        if type(reviewed) is not InventoryAudit:
+            raise TypeError('expected inventory audit')
+        current = self.inventory_audit(reviewed.account, reviewed.book)
+        if current != reviewed:
+            raise ValueError('stale review')
+        return PaperReviewDraft(current, proposal, reason, self._clock.wall())
+
+    def inventory_audit(self, account_id, book_id):
+        return self.audit_file(self.path, account_id, book_id)
+
+    @classmethod
+    def audit_file(cls, path: Path, account_id, book_id):
+        """Inspect an existing book without running the constructor's migrations."""
+        from backend.inventory_audit import InventoryAudit, audit
+        uri = path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute('BEGIN')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != 12:
+                return InventoryAudit(account_id, book_id, (), (f'unsupported schema: {version}',))
+            opening = cls._read(db, account_id, book_id)
+            if opening is None:
+                raise ValueError('unknown book')
+            try:
+                return audit(db, funding.replay(db, opening))
+            except ValueError as exc:
+                return InventoryAudit(account_id, book_id, (), (str(exc),))
+
     def _journal(self, db, selected_book):
         opening = self._read(db, *selected_book)
         if opening is None:
@@ -263,6 +295,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             result = check_funding(request, state, profile, processed.instant, initiator=initiator)
             if not result.available:
                 raise ValueError(result.reason)
+            if request.units > self._unallocated_units(db, journal, *selected_book, None, request.asset):
+                raise ValueError('position_required')
             return funding.append(db, journal, 'fund', command_id, command_id, *fields, received, processed)
 
     def hold(self, request, *, command_id, selected_book, scope, profile, action, risk=None):
@@ -283,6 +317,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             if not result.available:
                 raise ValueError(result.reason)
             check_risk(risk, request, holding, processed.instant)
+            if request.units > self._unallocated_units(db, journal, *selected_book, request.bot_id, request.asset):
+                raise ValueError('position_required')
             return funding.append(db, journal, 'hold', command_id, command_id, *fields, received, processed)
 
     def release(self, request, *, command_id, selected_book, scope):
@@ -331,6 +367,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             if reason is not None:
                 raise ValueError(reason)
             processed = self._clock.wall()
+            if request.units > self._unallocated_units(db, journal, *selected_book, request.bot_id, request.asset):
+                raise ValueError('position_required')
             return funding.append(db, journal, 'return', command_id, command_id, *fields, received, processed)
 
     @staticmethod
@@ -357,6 +395,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
                 raise ValueError(reason)
             processed = self._clock.wall()
             check_risk(risk, request, holding, processed.instant)
+            if request.units > self._unallocated_units(db, journal, *selected_book, None, request.asset):
+                raise ValueError('position_required')
             return funding.append(db, journal, 'parent_hold', command_id, command_id, *fields, received, processed)
 
     def parent_release(self, request, *, command_id, selected_book, initiator):
@@ -455,6 +495,8 @@ class SQLiteBooks(OrderEngine, MarketEvidenceStore, FillSimulationStore):
             if units > funding.free_units(journal, fill.bot_id, asset):
                 raise ValueError('insufficient_free_units')
             processed = self._clock.wall()
+            if units > self._unallocated_units(db, journal, *selected_book, fill.bot_id, asset):
+                raise ValueError('position_required')
             return funding.append_trade(db, journal, command_id, fill, received, processed)
 
     def performance(self, account_id, book_id, *, quote, marks, as_of, max_age_us):

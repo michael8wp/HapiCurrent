@@ -244,21 +244,44 @@ class OrderEngine:
             return None, None
         return data[17]['requested'], data[17]['position']
 
+    @staticmethod
+    def _unallocated_units(db, journal, account, book, bot, asset):
+        """Free units less the portion of tracked inventory not already on sell hold.
+
+        Use posted integer quantities, not prices, estimated fees or tax-lot identity.
+        Standalone and legacy executions change the ledger but never imply a link.
+        """
+        events = db.execute("""
+            SELECT e.execution, e.hold, o.side FROM orders o
+            JOIN order_events e ON e.account=o.account AND e.client=o.client
+            WHERE o.account=? AND o.book=? AND o.bot IS ? AND o.base=?
+              AND json_extract(o.payload, '$[17].position') IS NOT NULL
+        """, (account, book, bot, asset))
+        tracked = held = 0
+        for execution, hold, side in events:
+            if execution is not None:
+                command = journal.executions[execution]
+                fill = journal.history[command][2]
+                tracked += fill.base_units if side == 'buy' else -fill.base_units
+                tracked -= fill.fee_in(asset)
+            if side == 'sell' and hold is not None and hold not in journal.released:
+                held += journal.holds[hold][3]
+        if held > tracked:
+            raise ValueError('position_inventory_mismatch')
+        return funding.free_units(journal, bot, asset) - (tracked - held)
+
     def _bind_position(self, db, intent, requested, approved, cancel_entry_id):
         # Opening client IDs are already unique per account. Only the engine creates IDs.
-        if requested is None and intent.side is OrderSide.BUY:
-            return None, 'pos:' + intent.client_order_id
+        if requested is None:
+            return None, 'pos:' + intent.client_order_id if intent.side is OrderSide.BUY else None
         account, book = intent.account_id, intent.book_id
         links = self._position_links(db, account, book)
-        if requested is not None:
-            links = {k: v for k, v in links.items() if v == requested}
+        links = {k: v for k, v in links.items() if v == requested}
         positions = self._project_orders(db, account, book, links)
         for pid, position in positions.items():
             first = position.fills[0]
             if not position.base_units or (first.bot_id, first.base) != (intent.bot_id, intent.base):
                 continue
-            if requested is None:
-                return 'position_required', None
             if (first.quote, first.base_places, first.quote_places) != (
                     intent.quote, intent.base_places, intent.quote_places):
                 return 'position_not_open', None
@@ -278,7 +301,7 @@ class OrderEngine:
             if pending + (approved or intent.base_units) > position.base_units:
                 return 'position_quantity_exceeded', None
             return None, pid
-        return ('position_not_open', None) if requested is not None else (None, None)
+        return 'position_not_open', None
 
     def submit_order(self, intent, *, scope=None, profile=None, risk=None, decision=None, refs=None,
                      manual_override=False, would_have=None, fee_profile=None, quote_cap_units=None,
@@ -370,6 +393,10 @@ class OrderEngine:
             assigned = None
             if reason is None:
                 reason, assigned = self._bind_position(db, intent, position_id, approved, cancel_entry_id)
+            if reason is None and (intent.side is OrderSide.BUY or assigned is None):
+                asset, _, units = reservation
+                if units > self._unallocated_units(db, journal, account, book, intent.bot_id, asset):
+                    reason, assigned = 'position_required', None
             if reason is None and cancel_entry_id is not None:
                 # Admission and linkage succeeded. The cancellation and new hold must commit together.
                 self._close_in(db, account, book, cancel_entry_id, 'cancelled', client + '#cancel-entry',
@@ -565,7 +592,8 @@ class OrderEngine:
                 return done('fee_profile_mismatch')
             if intent.side is OrderSide.BUY:
                 principal = math.ceil(approved * intent.ratio())
-                fee = fee_estimate(fee_profile, Fraction(principal, 10**intent.quote_places), 'taker')
+                fee = fee_estimate(fee_profile, Fraction(principal, 10**intent.quote_places), 'taker',
+                                   base_quantity=Fraction(approved, 10**intent.base_places))
                 if fee.amount is None:
                     return done('fee_' + fee.reason)
                 if fee.currency is None:
@@ -972,6 +1000,10 @@ class OrderEngine:
                     raise ValueError('position_quantity_exceeded')
         if remaining:
             self._hold(db, journal, intent, remaining, hold_command, received, processed)
+        if intent.side is OrderSide.BUY or current.position_id is None:
+            # A fee or re-hold can consume more than the initial reservation.
+            if self._unallocated_units(db, journal, account_id, book_id, intent.bot_id, asset) < 0:
+                raise ValueError('position_required')
         return self._receipt(db, account_id, book_id, client_order_id)
 
     def _close_in(self, db, account_id, book_id, client_order_id, kind, command, reason, bound, received):

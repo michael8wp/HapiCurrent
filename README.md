@@ -62,6 +62,10 @@ During development, Git commits identify the application and its internal module
 
 The default server provides public Coinbase data, strategy and risk evaluation, and an unconfigured paper portfolio (`GET /api/v1/portfolio/paper`). It does not run bots, connect accounts, store credentials or place orders.
 
+**Local paper inventory review.** Overview reads `GET /api/v1/inventory/paper` separately from the opening snapshot. For a trusted, isolated development process use `create_app(books=store, selected_book=(account_id, book_id), inventory_review=True)` with an existing `SQLiteBooks` store. Bind directly to `127.0.0.1`, without a proxy or sharing service. Local checks are not authentication. The default instance has no selected book. Selection is server-side only. This uncached, manual-refresh view covers linked positions, not a complete wallet valuation. Quantities are signed atomic-unit strings with `places`; sequence numbers are strings. A warning does not authorize any action. No signing, repair or submission endpoint is provided.
+
+Review, Overview and Bots open the same whole-book investigation. `POST /api/v1/inventory/paper/preview` evaluates a snapshot digest and a reason (1–1000 characters) without posting a decision. Only the server supplies the fixed investigation proposal and simulated reviewer. Recheck the evidence after changes. The draft is temporary, not an override; the preparation time and statement hash can differ between previews.
+
 `backend.sqlite_books.SQLiteBooks(data_root, clock, asset_scales)` stores paper books in `paper-books.sqlite3` under a caller-selected private directory outside the installation. `run.create_app(books=store, selected_book=(account_id, book_id))` enables the existing portfolio GET for that book only. No HTTP write route is installed. Keep configured instances private; selection is not authentication.
 
 The backend library also includes the paper order executor, order admission, holds, lots and performance, archives, market evidence, the fill model, and XRPL asset support. These are exercised by tests rather than by the browser app.

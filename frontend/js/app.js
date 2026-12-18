@@ -2,7 +2,7 @@ import { initRouter } from "./core/router.js";
 
 const navigation = [
     ["overview", "Overview"], ["markets", "Markets"], ["trading", "Trading"],
-    ["bots", "Bots"], ["analytics", "Analytics"], ["settings", "Settings"],
+    ["bots", "Bots"], ["analytics", "Analytics"], ["review", "Review"], ["settings", "Settings"],
 ];
 
 function renderShell() {

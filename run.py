@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import hashlib
+import json
+from dataclasses import asdict
+from pydantic import BaseModel, ConfigDict, Field
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,7 +13,7 @@ from decimal import Decimal
 
 import uvicorn
 from fastapi import Request, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.market_data import (
@@ -122,6 +127,70 @@ async def market_candles(
         "timeframe": timeframe,
         "candles": candles,
     }
+
+
+class InvestigationNote(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
+    snapshot: str = Field(pattern='^[0-9a-f]{64}$')
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+def paper_inventory(request: Request):
+    return _inventory_response(request, None)
+
+
+def preview_investigation(request: Request, note: InvestigationNote):
+    return _inventory_response(request, note)
+
+
+def _inventory_response(request: Request, note: InvestigationNote | None):
+    """Local diagnostic only. No book selectors, filesystem arguments or write operations."""
+    state = request.app.state
+    headers = {'Cache-Control': 'no-store'}
+    if request.query_params:
+        raise HTTPException(400, 'Server selection only', headers=headers)
+    if state.selected_book is None:
+        if note is not None:
+            raise HTTPException(409, 'No selection', headers=headers)
+        return JSONResponse({'mode': 'paper', 'status': 'unselected'}, headers=headers)
+    local = {'127.0.0.1', '::1'}
+    if (state.inventory_review is not True or not request.client or request.client.host not in local
+            or request.url.hostname not in local | {'localhost'}
+            or any(k in request.headers for k in ('forwarded', 'x-forwarded-for', 'x-forwarded-host'))
+            or request.headers.get('sec-fetch-site', 'same-origin') != 'same-origin'):
+        raise HTTPException(403, 'Local review disabled', headers=headers)
+    if request.headers.get('origin', str(request.base_url).rstrip('/')) != str(request.base_url).rstrip('/'):
+        raise HTTPException(403, 'Local review only', headers=headers)
+    store, selection = state.books, state.selected_book
+    try:
+        report = store.inventory_audit(*selection)
+        snapshot = hashlib.sha256(json.dumps(asdict(report), sort_keys=True).encode()).hexdigest()
+        if note is not None:
+            if snapshot != note.snapshot or not report.needs_review or report.gaps:
+                raise HTTPException(409, 'Review unavailable or stale', headers=headers)
+            try:
+                draft = store.preview_reconciliation(
+                    report, proposal='Investigate inventory discrepancy', reason=note.reason)
+            except ValueError:
+                raise HTTPException(409, 'Refresh evidence', headers=headers) from None
+        if state.books is not store or state.selected_book != selection or state.inventory_review is not True:
+            raise HTTPException(409, 'Selection changed', headers=headers)
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, IndexError):
+        raise HTTPException(503, 'Inventory evidence unavailable', headers=headers) from None
+    if note is not None:
+        return JSONResponse(draft.to_wire(), headers=headers)
+    rows = []
+    for row in report.rows:
+        amounts = {name: str(getattr(row, name)) for name in (
+            'free', 'held', 'tracked', 'unallocated', 'current_shortage', 'peak_shortage', 'overcommitted')}
+        rows.append(dict(bot=row.bot, asset=row.asset, places=row.places, status=row.status,
+                         candidates=row.candidates, intervals=[
+                             [str(start), None if end is None else str(end)] for start, end in row.intervals
+                         ], **amounts))
+    return JSONResponse(dict(mode='paper', snapshot=snapshot, account=report.account, book=report.book,
+                             status=report.status, needs_review=report.needs_review,
+                             through_sequence=None if report.through_sequence is None else str(report.through_sequence),
+                             legacy_orders=report.legacy_orders, gaps=report.gaps, rows=rows), headers=headers)
 
 
 async def paper_portfolio(state: PaperPortfolioState = Depends(get_paper_portfolio_state)):
@@ -334,11 +403,12 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 def create_app(*, books: SQLiteBooks | None = None,
-               selected_book: tuple[str, str] | None = None) -> FastAPI:
+               selected_book: tuple[str, str] | None = None, inventory_review: bool = False) -> FastAPI:
     if selected_book is not None and books is None:
         raise ValueError("selecting a book requires a journal")
     application = FastAPI(title="HapiCurrent", version="0.1.0")
     application.state.paper_portfolio = PaperPortfolioState()
+    application.state.inventory_review = inventory_review
     application.state.books = books
     application.state.selected_book = selected_book
     application.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -347,6 +417,8 @@ def create_app(*, books: SQLiteBooks | None = None,
     application.get("/api/v1/market/products")(market_products)
     application.get("/api/v1/market/{symbol}/candles")(market_candles)
     application.get("/api/v1/portfolio/paper")(paper_portfolio)
+    application.get("/api/v1/inventory/paper")(paper_inventory)
+    application.post("/api/v1/inventory/paper/preview")(preview_investigation)
     application.post("/api/v1/risk/evaluate")(risk_evaluation)
     application.post("/api/v1/strategy/evaluate", response_model=StrategyEvaluationResponse)(strategy_evaluation)
     application.websocket("/ws/v1")(websocket_endpoint)
