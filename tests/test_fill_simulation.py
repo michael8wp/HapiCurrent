@@ -94,6 +94,61 @@ def step(o, queue, trades, model=MODEL, now=LATER, **kw):
 
 
 class FillModelTests(unittest.TestCase):
+    def test_sell_reserve_checks_fee_against_both_position_and_free_asset(self):
+        from backend.fee_reservation import plan_base_sell
+        prof = profile(fee_currency='BTC')
+        args: dict = dict(profile=prof, principal=100, max_fills=2, position_units=152,
+                    other_principal=49, other_fees=1, free_units=102)
+        hold = plan_base_sell(**args)
+        self.assertEqual((hold.principal, hold.fees, hold.total), (100, 2, 102))
+        for change, reason in [({'position_units': 151}, 'position'), ({'free_units': 101}, 'free'),
+                               ({'other_fees': 2}, 'position'), ({'max_fills': None}, 'bound')]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                plan_base_sell(**{**args, **change})
+
+    def test_sell_reserve_split_replay_release_and_profile_drift(self):
+        from backend.fee_reservation import plan_base_sell, SellCharge, replay_sell
+        prof = profile(fee_currency='BTC')
+        budget = plan_base_sell(profile=prof, principal=100, max_fills=2, position_units=102,
+                                other_principal=0, other_fees=0, free_units=102)
+        first = SellCharge(execution='a', profile=prof, role='maker', units=1, asset='BTC', fee=1)
+        last = replace(first, execution='b', units=99, role='taker')
+        partial = replay_sell(budget, [first])
+        self.assertEqual((partial.remaining.principal, partial.remaining.fees, partial.released), (99, 1, 0))
+        filled = replay_sell(budget, [first, last])
+        self.assertEqual((filled.remaining.total, filled.paid, filled.released), (0, 2, 0))
+        self.assertEqual(filled, replay_sell(budget, [first, last]))
+        self.assertEqual(replay_sell(budget, [first], cancel=True).released, 100)
+        self.assertEqual(replay_sell(budget, [replace(first, units=100)]).released, 1)
+        for bad, why in [(first, 'duplicate'), (replace(last, units=98), 'fill limit'),
+                         (replace(last, asset='USD'), 'asset'), (replace(last, fee=0), 'fee'),
+                         (replace(last, units=100), 'quantity'), (replace(last, fee=True), 'fee'),
+                         (replace(last, profile=replace(prof, version=2)), 'profile'),
+                         (replace(last, profile=replace(prof, tier=None)), 'profile')]:
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                replay_sell(budget, [first, bad])
+        with self.assertRaisesRegex(ValueError, 'terminal'):
+            replay_sell(budget, [first, last], cancel=True)
+
+    def test_sell_reserve_matches_model_rounding_for_each_role(self):
+        from backend.fee_reservation import plan_base_sell, SellCharge, replay_sell
+        prof = profile(fee_currency='BTC')
+        resting = order(BTC, '101', side='sell')
+        view = market(None, [trade(1, '101', '1.30000001', 'BUY')])
+        maker = MODEL.evaluate(ctx(resting, view, queue=anchored(resting, prof=prof), now=LATER, prof=prof)).fill
+        taker = MODEL.evaluate(ctx(order(BTC // 2, '99', side='sell'), prof=prof)).fill
+        for fill, expected_role in ((maker, 'maker'), (taker, 'taker')):
+            assert fill is not None and fill.fee_units is not None and fill.fee_asset is not None
+            self.assertEqual(fill.liquidity, expected_role)
+            initial = plan_base_sell(profile=prof, principal=fill.base_units, max_fills=1,
+                                     position_units=BTC, other_principal=0, other_fees=0, free_units=BTC)
+            charge = SellCharge(execution='one', profile=prof, role=fill.liquidity,
+                                units=fill.base_units, asset=fill.fee_asset, fee=fill.fee_units)
+            result = replay_sell(initial, [charge])
+            self.assertEqual(result.paid, fill.fee_units)
+            self.assertEqual(initial.total, fill.base_units + result.paid + result.released)
+            self.assertEqual(result.remaining.total, 0)
+
     def test_base_denomination_uses_executed_quantity_not_quote_notional(self):
         prof = profile(fee_currency='BTC')
         for side, price in [('buy', '100'), ('sell', '99')]:
