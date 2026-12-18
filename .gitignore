@@ -42,3 +42,5 @@ baselines/turtle_s1_sweep_2026-12-16.json
 baselines/strategy001_first_run_2026-12-16.json
 baselines/strategy001_first_run_2026-12-16_signals.csv
 baselines/rsi2_sweep_2026-12-16.json
+baselines/donchian_control_baseline_2026-12-15.json
+baselines/donchian_control_baseline_2026-12-15_signals.csv
