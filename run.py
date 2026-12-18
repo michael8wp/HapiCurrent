@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import hashlib
+import secrets
 import json
 from dataclasses import asdict
 from pydantic import BaseModel, ConfigDict, Field
@@ -164,7 +165,9 @@ def _inventory_response(request: Request, note: InvestigationNote | None):
     store, selection = state.books, state.selected_book
     try:
         report = store.inventory_audit(*selection)
-        snapshot = hashlib.sha256(json.dumps(asdict(report), sort_keys=True).encode()).hexdigest()
+        snapshot = hashlib.sha256(
+            state.review_epoch + json.dumps(asdict(report), sort_keys=True).encode()
+        ).hexdigest()
         if note is not None:
             if snapshot != note.snapshot or not report.needs_review or report.gaps:
                 raise HTTPException(409, 'Review unavailable or stale', headers=headers)
@@ -409,6 +412,8 @@ def create_app(*, books: SQLiteBooks | None = None,
     application = FastAPI(title="HapiCurrent", version="0.1.0")
     application.state.paper_portfolio = PaperPortfolioState()
     application.state.inventory_review = inventory_review
+    # Review snapshots expire on restart; this is not an authorization token.
+    application.state.review_epoch = secrets.token_bytes(32)
     application.state.books = books
     application.state.selected_book = selected_book
     application.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")

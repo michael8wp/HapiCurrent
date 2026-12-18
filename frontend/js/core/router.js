@@ -5,13 +5,14 @@ const routes = {
     "/bots": () => import("../pages/bots/index.js"),
     "/analytics": () => import("../pages/analytics/index.js"),
     "/review": () => import("../pages/review/index.js"),
+    "/help": () => import("../pages/help/index.js"),
     "/settings": () => import("../pages/settings/index.js"),
 };
 
 let activePage = null;
 
 export async function navigate(path) {
-    const normalized = routes[path] ? path : "/overview";
+    const normalized = path.startsWith("/help/") ? "/help" : routes[path] ? path : "/overview";
     if (activePage?.unmount) await activePage.unmount();
     document.querySelectorAll("[data-route]").forEach((link) => {
         const selected = link.dataset.route === normalized;
